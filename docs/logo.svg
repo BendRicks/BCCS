@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="180" viewBox="0 0 640 180" role="img" aria-label="BCCS, BC-250 Console Station">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#7c3aed"/></linearGradient>
+  </defs>
+  <g transform="translate(24 26)">
+    <rect width="128" height="128" rx="28" fill="url(#g)"/>
+    <g fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M64 24 L77 46 H51 Z"/>
+      <circle cx="95" cy="64" r="11.5"/>
+      <path d="M55 87 L73 105 M73 87 L55 105"/>
+      <rect x="22" y="53" width="22" height="22"/>
+    </g>
+  </g>
+  <g font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="180" y="104" font-size="88" font-weight="800" letter-spacing="2" fill="#6d6af7">BCCS</text>
+    <text x="184" y="142" font-size="24" font-weight="500" fill="#8b949e">BC-250 Console Station</text>
+  </g>
+</svg>

@@ -1,59 +1,143 @@
-# BCCS: BC-250 Console Station
+<p align="center"><img src="docs/logo.svg" width="480" alt="BCCS, BC-250 Console Station"></p>
 
-One plugin for SteamOS ([Decky Loader](https://decky.xyz)) that turns an AMD BC-250 board into a console for the PS4 and PS5 games you own.
-Drop a game's folder into `~/Games/PS4` or `~/Games/PS5`: it appears in the Steam library by itself, with its cover, and starts like any other game.
+<p align="center">
+  <b>PS4 and PS5 games on the AMD BC-250, right in your Steam library.</b>
+</p>
 
-[По-русски, подробно: установка, все настройки, что проверено](BCCS/README.md)
+<p align="center">
+  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.15.0-3b82f6" alt="Download 1.15.0"></a>
+  <img src="https://img.shields.io/badge/SteamOS-Decky%20plugin-1a9fff?logo=steamdeck&logoColor=white" alt="SteamOS, Decky plugin">
+  <img src="https://img.shields.io/badge/GPU-gfx1013-ed1c24?logo=amd&logoColor=white" alt="GPU gfx1013">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-7c3aed" alt="License: GPL-2.0"></a>
+</p>
 
-| Part | What it is |
-|---|---|
-| PS4 | **BCPS**, a layer of our own: translates the console's shaders and GPU commands straight to the BC-250's GPU, without Vulkan. The console's system comes from [shadPS4](https://github.com/shadps4-emu/shadPS4) |
-| PS5 | [KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) with our patches ([BCCS/kyty](BCCS/kyty)), also without Vulkan |
-| Upscaling | FSR 1 built in. HelixSR (FSR 4) on a button: closed freeware, fetched from its author's page, not part of this package |
-| Graphics driver | optional: Mesa with DirectMesh, so that Steam games which need mesh shaders start on the BC-250 |
+<p align="center"><img src="docs/screenshots/god-of-war.jpg" width="100%" alt="God of War on a BC-250, 4K with HelixSR"></p>
 
-**No games, firmware, keys or any code of Sony's are here, and none will be.** You need your own games, already in a form that can be run; BCCS does not decrypt anything.
+BCCS is a [Decky](https://decky.xyz) plugin for SteamOS. Put a game into `~/Games/PS4` or `~/Games/PS5` and it shows up in the Steam library with its cover, ready to start with a gamepad.
 
-## What it runs on
+PS4 games run on **BCPS**, our own renderer. It translates the console's shaders and GPU commands directly for the BC-250 and submits them to the kernel driver, with no Vulkan in between. The rest of the console comes from [shadPS4](https://github.com/shadps4-emu/shadPS4). PS5 games run on [KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) with our patches.
 
-Only the AMD BC-250 with SteamOS (tested: 3.9.10, kernel 7.2). Not a PC, not a Steam Deck. It has been tested on **one** board: treat it as an early release and keep copies of your saves.
+> [!IMPORTANT]
+> Not affiliated with Sony Interactive Entertainment or PlayStation. No games, firmware or keys are included, and BCCS does not decrypt anything. Use only game files you obtained legally.
+
+## Features
+
+- **4K at 60 fps.** Six of the seven PS4 games we tested hold it. The seventh, Horizon Zero Dawn, holds it most of the time
+- **Upscaling:** FSR 1 is built in, and [HelixSR](https://github.com/lonewolf0622/HelixSR) (FSR 4) installs with one button
+- **Frame generation** for PS4 games: a quarter, a third or half of the frames are generated, up to 60 fps
+- **Frame rate unlock:** games capped at 30 fps can run at up to 60, or at a lower limit for a quieter console
+- **Any gamepad Steam knows,** with Steam Input layouts. Pads without a touch pad get one on View + right stick
+- **Mods:** put them into `GAME-mods` next to the game and the game's own files stay untouched
+- **For your Steam games too:** HelixSR per game, and a graphics driver with mesh shaders for titles that refuse to start without them
+
+## PS4 games
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/bloodborne.jpg" alt="Bloodborne"><br><sub>Bloodborne</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/horizon.jpg" alt="Horizon Zero Dawn"><br><sub>Horizon Zero Dawn</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/the-order.jpg" alt="The Order: 1886"><br><sub>The Order: 1886</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/the-last-of-us.jpg" alt="The Last of Us Remastered"><br><sub>The Last of Us Remastered</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/until-dawn.jpg" alt="Until Dawn"><br><sub>Until Dawn</sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/sons-of-sparta.jpg" alt="God of War Sons of Sparta"><br><sub>God of War Sons of Sparta</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Screenshots taken on the BC-250 with the installed plugin. The large one is God of War.</sub></p>
+
+| Game | 4K with HelixSR | Late frames | Tested |
+|---|---|---|---|
+| The Last of Us Remastered | 60 fps | up to 0.2 % | over an hour |
+| God of War | 60 fps, unlocked from 30 | up to 0.9 % | 1 hour |
+| Bloodborne | 60 fps with a 60 fps mod | up to 0.8 % | 1 hour |
+| The Order: 1886 | 60 fps, unlocked from 30 | up to 0.8 % | 1 hour, one location |
+| Until Dawn | 60 fps | up to 0.7 % | 1 hour, prologue and chapter 1 |
+| God of War Sons of Sparta | 60 fps (FSR 1) | none to speak of | 20 minutes |
+| Horizon Zero Dawn | 60 fps, unlocked from 30; 40-50 in the busiest views | up to 7.4 % | over an hour |
+
+None of these runs crashed or hung. There is no compatibility list to get on: any other game starts the same way, we just haven't tried it. If you do, [tell us how it went](https://github.com/BendRicks/BCCS/issues).
+
+> [!NOTE]
+> Measured on a board with **all 40 compute units enabled**, the GPU at up to 2000 MHz and 8 CPU cores at 3.5 GHz. A stock BC-250 has 24 compute units and 6 cores, so expect less from it: lower the upscaled resolution or turn on frame generation.
+
+On PS5, The Last of Us Part II Remastered runs at 60 fps through its first level. For other titles see [KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native#status).
 
 ## Install
 
-1. SteamOS, gaming mode: Decky → settings → General → **Developer mode** on.
-2. Developer → **Install Plugin from ZIP File** → the zip from Releases. Compare its sum with `BCCS/SHA256SUMS`.
-3. Wait about a minute. Then, if you want it: panel BCCS → **Install HelixSR**.
-4. For PS5 games: BCCS → **Kernel config** → Apply, and restart the board.
+You need a BC-250 with SteamOS and [Decky Loader](https://decky.xyz).
 
-At first a game runs as its makers meant it: its own frame rate, its own picture, no upscaler. Everything else is on the game's page, tab **BCCS**.
+1. Download `BCCS-1.15.0.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
+2. Decky settings > General > turn on **Developer mode**
+3. Decky settings > Developer > **Install Plugin from ZIP File**
+4. Open BCCS and wait a minute while it unpacks. Press **Install HelixSR** if you want FSR 4 and frame generation
+5. For PS5 games: **Kernel config** > Apply, then reboot
 
-## What was tested
+Copy your games:
 
-About an hour of play each where it says so, HelixSR to 4K (Sons of Sparta: FSR 1), 60 frames per second wanted (16.67 ms), GPU at most 2000 MHz. Games with a limit of 30 had it lifted in the settings.
+| Console | Folder | A game is |
+|---|---|---|
+| PS4 | `~/Games/PS4` | a folder with `eboot.bin` and `sce_sys/param.sfo` |
+| PS5 | `~/Games/PS5` | a folder with `sce_sys/param.json`, or a `.zar` archive |
 
-| PS4 game | Played | Mean, ms a frame | Late pictures | GPU's work, ms |
-|---|---|---|---|---|
-| The Last of Us Remastered | 65 min | 16.67-16.68 | up to 0.23 % | 7-11 |
-| God of War | 60 min | 16.66-16.80 | up to 0.86 % | 9-14 |
-| Bloodborne (with a player's mod) | 60 min | 16.67-16.72 | up to 0.82 % | 7-14 |
-| The Order: 1886 | 60 min, one place | 16.67-16.86 | up to 0.80 % | 10-12 |
-| Until Dawn | 60 min, prologue and first chapter | 16.67-16.73 | up to 0.69 % | 2-15 |
-| God of War Sons of Sparta (FSR 1) | 18 min | 16.67 | up to 0.04 % | 2.5 |
-| Horizon Zero Dawn | 65 min | 16.67-17.87 | up to 7.4 % | 9-13 |
+They appear under Non-Steam within ten minutes, or at once if you open BCCS > Games. External drives work as well.
 
-No hang and no crash in these runs. Mostly versions 1.14.4 to 1.14.6. PS5: The Last of Us Part II Remastered, the first level at 60.
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/library.jpg" alt="PS4 and PS5 games in the Steam library"></td>
+    <td width="50%"><img src="docs/screenshots/settings.jpg" alt="The BCCS tab of a game"></td>
+  </tr>
+</table>
 
-Any other PS4 game starts the same way, there is no list of allowed ones; but only these have been played, and only parts of them. Reports are welcome.
+Every game starts out the way it was made: its own frame rate, no upscaler, no generated frames. To change that, open the game in Steam and go to the **BCCS** tab. All the options are explained in the [settings guide](docs/settings.md).
 
-## Known limits
+## Upscaling and frame generation
 
-- Horizon Zero Dawn falls to 40-50 frames per second where very much is in view. The first minutes of any game stutter while its shaders are translated; they are kept afterwards.
-- PS5: one game tried for long. No HDR, no HelixSR, no frame generation there.
-- A real DualShock 4 or DualSense works through Steam Input as an Xbox pad; its own touch pad and gyro are untested.
-- One restart of the whole board on 29 December has no explanation. Another cause of restarts was found and mended before.
+A PS4 game draws 1080p. BCCS can bring that to 4K in two ways:
 
-## Build
+| | FSR 1 | HelixSR (FSR 4) |
+|---|---|---|
+| Picture | sharper than plain scaling | clearly more detail, stable edges |
+| GPU time per frame | about 1 ms | 3-4 ms |
+| Works in | every game | games with a 3D camera |
+| Comes from | built in | downloaded from its author by a button |
 
-[BUILD.md](BUILD.md). Licences: [LICENSES.md](LICENSES.md); the whole is GPL-2.0-only.
+HelixSR expects a game that was written for it, and a PS4 game knows nothing about upscalers. BCCS fills that gap: it finds the scene, its depth and the camera in the running game, shifts the picture by fractions of a pixel, works out the motion and hands all of it to HelixSR. HelixSR itself is used exactly as its author released it.
 
-Much of the code and the text here was written with an AI assistant (Claude) and checked on the board.
+Frame generation uses AMD's FSR 3.1 library that ships in the HelixSR package. We added a pass that keeps subtitles and the HUD intact.
+
+| Mode | Drawn + generated | Good for |
+|---|---|---|
+| 1 in 4 | 45 + 15 | a slightly quieter console |
+| 1 in 3 | 40 + 20 | a quieter console |
+| 1 in 2 | 30 + 30 | games that don't reach 60 on their own; 25-40 % less GPU work than 60 drawn frames |
+
+It adds a little input lag, needs HelixSR installed, and expects a 60 Hz screen. Menus, videos and 2D games are left alone.
+
+## Known issues
+
+- Shaders are translated the first time they appear, so the first minutes of a new game stutter. The result is cached
+- Horizon Zero Dawn drops to 40-50 fps where thousands of objects are in view. The CPU is the limit there
+- PS5 games: no HDR, HelixSR or frame generation yet
+- DualShock 4 and DualSense work as Xbox pads through Steam Input. Their own touch pad and gyro are untested
+- Developed and tested on a single board. Back up saves you care about
+
+## Documentation
+
+- [Settings guide](docs/settings.md): every option, gamepad buttons, mods, external drives, where files are kept
+- [Steam games](docs/steam-games.md): HelixSR and the mesh shader driver
+- [How it works](docs/how-it-works.md): from a PS4 draw call to the BC-250
+- [Building](docs/building.md)
+
+## License
+
+[GPL-2.0-only](LICENSE), because BCCS includes KytyPS5-Native. The components and their licenses are listed in [docs/licenses.md](docs/licenses.md).
+
+## Thanks
+
+- [shadPS4](https://github.com/shadps4-emu/shadPS4): the shader recompiler and the PS4 system our renderer stands on
+- [KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native), [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Kyty](https://github.com/InoriRus/Kyty): PS5 support and the plugin BCCS grew out of
+- [Mesa](https://mesa3d.org): the ACO compiler, the register database and addrlib
+- [HelixSR](https://github.com/lonewolf0622/HelixSR) and [AMD FidelityFX](https://gpuopen.com/fidelityfx-superresolution/)
+- [DirectMesh](https://github.com/MastaG/linux-cachyos-bc250) and everyone in the BC-250 community who made this board usable
