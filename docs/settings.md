@@ -61,7 +61,7 @@ The first time you start a game with a gamepad that is not a DualShock 4 or Dual
 
 ### Motion sensor
 
-Games get the motion of the gamepad's own sensor, and there is nothing to switch on. BCCS asks Steam for the readings, so any gamepad whose motion sensor Steam can read should work. It is confirmed on one so far, the 8BitDo Ultimate 2 Wireless.
+Games get the motion of the gamepad's own sensor, and there is nothing to switch on. BCCS asks Steam for the readings, so any gamepad whose motion sensor Steam can read should work. It is confirmed on one so far, the 8BitDo Ultimate 2 Wireless, in Until Dawn.
 
 - The 8BitDo Ultimate 2 Wireless sends motion in D-input mode only.
 - Xbox gamepads have no motion sensor.

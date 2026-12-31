@@ -13,7 +13,7 @@
 
 <p align="center"><img src="docs/screenshots/god-of-war.jpg" width="100%" alt="God of War on a BC-250 with HelixSR"></p>
 
-BCCS is a [Decky](https://decky.xyz) plugin for SteamOS. Put a game into `~/Games/PS4` or `~/Games/PS5` and it shows up in the Steam library with its cover, ready to start with a gamepad.
+BCCS is a [Decky](https://decky.xyz) plugin that makes PS4 and PS5 games feel at home in SteamOS. Put a game into `~/Games/PS4` or `~/Games/PS5` and it shows up in the Steam library with its cover. You start it, set it up and leave it with a gamepad, like any other Steam game. Playing takes no desktop mode and no separate launcher.
 
 PS4 games run on **BCPS**, our own renderer. It translates the console's shaders and GPU commands directly for the BC-250 and submits them to the kernel driver, with no Vulkan in between. The rest of the console comes from [shadPS4](https://github.com/shadps4-emu/shadPS4). PS5 games run on [KytyPS5-Native](https://github.com/superkeka/KytyPS5-Native) with our patches.
 
@@ -27,7 +27,7 @@ PS4 games run on **BCPS**, our own renderer. It translates the console's shaders
 - **Frame generation** for PS4 games: a quarter, a third or half of the frames are generated, up to 60 fps
 - **Frame rate unlock:** games capped at 30 fps can run at up to 60, or at a lower limit for a quieter console
 - **Any gamepad Steam knows.** All controls live in Steam Input, and a ready layout covers the console's touch pad
-- **Motion controls** in PS4 and PS5 games, read through Steam from the gamepad's own sensor
+- **Working gyro:** motion controls in PS4 and PS5 games, with nothing to switch on. [How it works](#motion-controls)
 - **Mods:** put them into `GAME-mods` next to the game and the game's own files stay untouched
 - **For your Steam games too:** HelixSR per game, and a graphics driver with mesh shaders for titles that refuse to start without them
 
@@ -92,6 +92,28 @@ They appear under Non-Steam within ten minutes, or at once if you open BCCS > Ga
 </table>
 
 Every game starts out the way it was made: its own frame rate, no upscaler, no generated frames. To change that, open the game in Steam and go to the **BCCS** tab. All the options are explained in the [settings guide](docs/settings.md).
+
+## Part of SteamOS
+
+The goal is the smoothest possible fit into the SteamOS interface, so BCCS uses what Steam already has and adds as little of its own as it can:
+
+- **Library:** games add themselves, with covers, and start from their usual Steam page
+- **Settings:** a **BCCS** tab on the game's own page, no separate configuration program
+- **Controls:** everything is set in Steam Input. A ready layout names the buttons as the console does and gives any gamepad a touch pad
+- **Steam menu:** it opens over PS4 and PS5 games, and **Exit game** works as usual
+- **Notices:** when your gamepad is not a DualShock 4 or DualSense, Steam says so in its own window, once per game
+
+## Motion controls
+
+The gyro works in games that use the console's motion sensor. We played Until Dawn with an 8BitDo Ultimate 2 Wireless in D-input mode. Other gamepads and motion controls in PS5 games still need testing.
+
+Steam gives a game a virtual gamepad without a motion sensor. It does read the real one, though, so BCCS takes the data from there:
+
+1. The plugin asks Steam to keep the gamepad's gyro on while a PS4 or PS5 game runs
+2. A small helper next to the game gets the raw gyro and accelerometer readings through Steam Input's own interface
+3. BCCS converts them to the console's axes and units, and the game sees them as the sensor of its own controller. Gravity keeps the orientation from drifting
+
+There is no list of supported gamepads in BCCS: if Steam can read the sensor, the game should get it. More in the [settings guide](docs/settings.md#motion-sensor).
 
 ## Upscaling and frame generation
 
