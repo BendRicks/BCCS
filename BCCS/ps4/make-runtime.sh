@@ -41,7 +41,7 @@ for t in bcps_aco_server ps4_dsurf; do
     chmod 755 "$OUT/bin/$t"
 done
 
-cp "$HERE/run-ps4.sh" "$HERE/bccs_ps4game.py" "$HERE/../steam/steam_lean.py" "$HERE/../steam/after_game.sh" "$P/capture/fast.env" "$OUT/"; chmod 755 "$OUT/run-ps4.sh" "$OUT/after_game.sh"
+cp "$HERE/run-ps4.sh" "$HERE/bccs_ps4game.py" "$HERE/../steam/steam_lean.py" "$HERE/../steam/after_game.sh" "$HERE/../steam/steam_away.sh" "$P/capture/fast.env" "$OUT/"; chmod 755 "$OUT/run-ps4.sh" "$OUT/after_game.sh" "$OUT/steam_away.sh"
 cp "$P/src/shadPS4/LICENSE" "$OUT/licenses/shadPS4-GPL-2.0.txt"
 for p in glibc gcc-libs libstdc++ libgcc fmt spirv-tools; do
     [ -d "/usr/share/licenses/$p" ] && cp -rL "/usr/share/licenses/$p" "$OUT/licenses/$p"

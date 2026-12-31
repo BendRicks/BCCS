@@ -4,7 +4,8 @@
 #   fps=own|30|35|...|60     own: the game's own rate; above it the limit it asks the system for is lifted
 #   upscale=off|on|helix     on: FSR 1, helix: HelixSR; out=auto|2160|1800|1440: how many rows they make
 #   lang=steam|english|russian|...    the console's language: Steam's own, or one by Steam's name for it
-#   hdr=off|keep, steam=lean|full (lean: Steam is kept small while the game runs, steam_lean.py)
+#   hdr=off|keep, steam=lean|full|unload (lean: Steam is kept small while the game runs, steam_lean.py; unload: it is stopped for
+#   that time, steam_away.sh, and the pad's middle button opens a menu of the layer's own)
 # The player's own changes to a game lie beside it, in "<game folder>-mods": files are laid over the game's, a patch file in
 # shadPS4's format (*.xml, its patches with isEnabled="true") is handed over.
 # BCPS draws every game itself, straight on the GPU, and shows the frames itself too: no Vulkan anywhere. shadPS4 brings
@@ -43,6 +44,16 @@ fi
 value() { printf '%s\n' "$READY" | sed -n "s/^$1=//p"; }
 TITLE=$(value TITLE) PATCH=$(value PATCH)
 LOG=$SHARE/logs/$TITLE.log
+# Without Steam: a unit of its own, outside Steam's process tree. This call returns at once, so for Steam the game is over. Everything is read anew there.
+steam_runs() { [ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" = active ]; }
+if [ "$(value STEAM)" = unload ] && [ -z "${BCCS_ALONE:-}" ] && steam_runs; then
+	exec 9>&-
+	more=()
+	for v in XDG_DATA_HOME XDG_CONFIG_HOME BCCS_TEST_ENV BCCS_ROOT_DISPLAY; do [ -z "${!v:-}" ] || more+=(-E "$v=${!v}"); done
+	systemctl --user reset-failed "bccs-ps4-$TITLE" 2>/dev/null
+	exec systemd-run --user --collect --quiet --unit="bccs-ps4-$TITLE" -p "ExecStopPost=\"$HERE/steam_away.sh\" back \"$LOG\"" -p TimeoutStopSec=150 \
+		-E BCCS_ALONE=424244 -E DISPLAY="${DISPLAY:-:1}" "${more[@]}" "$0" "$@"
+fi
 [ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
 
 set -a
@@ -88,6 +99,14 @@ keep() {
 		show && size < '"${BCCS_LOG_MAX:-67108864}"' { print; size += length($0); if (++lines % 50 == 0) fflush() }' >> "$LOG"
 }
 cd "$SHARE/ps4-data" || exit 1
+if [ -n "${BCCS_ALONE:-}" ]; then
+	SCREEN=$(for c in /sys/class/drm/card*-*/status; do [ "$(cat "$c")" = connected ] && head -1 "${c%/*}/modes" && break; done)
+	"$HERE/steam_away.sh" away "$LOG" "${SCREEN:-1920x1080}" 9>&-
+	# What gamescope's session gives the programs that Steam starts.
+	[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" ] ||
+		export GAMESCOPE_WAYLAND_DISPLAY=$(sed -n 's/^GAMESCOPE_WAYLAND_DISPLAY=//p' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gamescope-environment" 2>/dev/null)
+	export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 BCPS_MOTION_HELPER= # the pad itself is the game's, its motion sensor too
+fi
 # A game that crashes ends at once: without this the system first writes its 9 GB of memory out, a black screen for a
 # minute. The log has what is needed ("[crash]").
 echo 0 > /proc/self/coredump_filter 2>/dev/null
@@ -115,7 +134,7 @@ composed_back() {
 }
 lean() { python3 "$HERE/steam_lean.py" "$@" 9>&-; }
 LEAN=
-[ "$(value STEAM)" = lean ] && [ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" = active ] && LEAN=1
+[ "$(value STEAM)" = lean ] && steam_runs && LEAN=1
 HDR=1; [ "$(value HDR)" = keep ] && HDR=
 # Once more from outside, for a starter that is killed.
 systemd-run --user --collect --quiet --setenv=COMPOSED="$COMPOSED" --setenv=LEAN="$LEAN" --setenv=HDR=$HDR --setenv=BCPS_CLOCK="${BCPS_CLOCK:-}" \
@@ -130,6 +149,11 @@ LD_PRELOAD=$BCCS_PRELOAD "$HERE/lib/ld-linux-x86-64.so.2" --library-path "$HERE/
 PID=$!
 trap 'kill -TERM $PID 2>/dev/null' TERM INT HUP
 [ -z "$LEAN" ] || lean $PID "$LOG" &
+# Without Steam nobody else tells gamescope what to show.
+[ -z "${BCCS_ALONE:-}" ] || while kill -0 $PID 2>/dev/null; do
+	DISPLAY=${BCCS_ROOT_DISPLAY:-:0} xprop -root -f GAMESCOPECTRL_BASELAYER_APPID 32co -set GAMESCOPECTRL_BASELAYER_APPID "$BCCS_ALONE" 2>/dev/null
+	sleep 2
+done 9>&- &
 wait $PID; CODE=$?
 kill -0 $PID 2>/dev/null && { wait $PID; CODE=$?; } # a signal ends the first wait
 echo "== exit=$CODE $(date)" >> "$LOG"

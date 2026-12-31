@@ -55,6 +55,9 @@ void TestPad(SDL_Window* window) {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD, desc.naxes = SDL_GAMEPAD_AXIS_COUNT, desc.nbuttons = SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, desc.name = "BCPS test pad";
+    if (std::getenv("BCPS_PAD_SPARE")) { // one before it that nobody touches
+        SDL_OpenJoystick(SDL_AttachVirtualJoystick(&desc));
+    }
     SDL_Joystick* const pad = SDL_OpenJoystick(SDL_AttachVirtualJoystick(&desc));
     if (!pad) {
         std::fprintf(stderr, "NATIVE-PAD no test pad: %s\n", SDL_GetError());

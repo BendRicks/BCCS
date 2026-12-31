@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.17.6-3b82f6" alt="Download 1.17.6"></a>
+  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.18.0-3b82f6" alt="Download 1.18.0"></a>
   <img src="https://img.shields.io/badge/SteamOS-Decky%20plugin-1a9fff?logo=steamdeck&logoColor=white" alt="SteamOS, Decky plugin">
   <img src="https://img.shields.io/badge/GPU-gfx1013-ed1c24?logo=amd&logoColor=white" alt="GPU gfx1013">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-7c3aed" alt="License: GPL-2.0"></a>
@@ -69,7 +69,7 @@ On PS5, The Last of Us Part II Remastered runs at 60 fps through its first level
 
 You need a BC-250 with SteamOS and [Decky Loader](https://decky.xyz).
 
-1. Download `BCCS-1.17.6.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
+1. Download `BCCS-1.18.0.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
 2. Decky settings > General > turn on **Developer mode**
 3. Decky settings > Developer > **Install Plugin from ZIP File**
 4. Open BCCS and wait a minute while it unpacks. Press **Install HelixSR** if you want FSR 4 and frame generation
@@ -101,6 +101,7 @@ The goal is the smoothest possible fit into the SteamOS interface, so BCCS uses 
 - **Settings:** a **BCCS** tab on the game's own page, no separate configuration program
 - **Controls:** everything is set in Steam Input. A ready layout names the buttons as the console does and gives any gamepad a touch pad
 - **Steam menu:** it opens over PS4 and PS5 games, and **Exit game** works as usual
+- **Or no Steam at all:** if a game runs out of memory, choose **Unload it** on its BCCS tab. Steam stops for as long as that game runs, the Guide (PS) button opens a small menu with **Exit game**, and Steam is back a few seconds after you leave
 - **Notices:** when your gamepad is not a DualShock 4 or DualSense, Steam says so in its own window, once per game
 
 ## Motion controls

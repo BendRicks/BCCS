@@ -3070,3 +3070,21 @@ edit("core/libraries/font/font_internal.cpp",
                                              shadNotifications::stockIcons::shadPS4);
 """, """        LOG_WARNING(Lib_Font, "the console's own fonts are not there, the bundled ones are used");
 """))
+
+# 31. A game with Steam unloaded: no Steam menu to leave it by, and nobody who tells gamescope which window to show (native/bcps_alone.h). shadPS4's
+# question whether to quit becomes a menu, on the pad's middle button then (native/bcps_menu.h); the presses in it are not the game's.
+edit("sdl_window.cpp",
+     ("#include \"video_core/renderer_native/bcps_pad_sdl.h\"\n", "#include \"video_core/renderer_native/bcps_alone.h\"\n#include \"video_core/renderer_native/bcps_pad_sdl.h\"\n"),
+     ("    if (ImGui::Core::ProcessEvent(&event)) {\n", "    if (AloneMenu(event, controllers[0]->m_sdl_gamepad)) {\n        return;\n    }\n    if (ImGui::Core::ProcessEvent(&event)) {\n"),
+     ("void WindowSDL::InitTimers() {\n", "void WindowSDL::InitTimers() {\n    AloneWindow(window);\n"))
+path = src / "core/devtools/layer.cpp"
+text = path.read_text()
+start, end = text.index("    if (show_quit_window) {\n"), text.index("    if (show_volume) {\n")
+path.write_text(text[:start] + "    MenuDraw(show_simple_fps, Overlay::ToggleSimpleFps);\n\n" + text[end:])
+edit("core/devtools/layer.cpp",
+     ("static bool show_quit_window = false;\n", ""),
+     ('#include "imgui/imgui_std.h"\n', '#include "imgui/imgui_std.h"\n#include "imgui/renderer/imgui_core.h"\n'),
+     ("static bool show_volume = false;\n", '#include "video_core/renderer_native/bcps_menu.h"\n\nstatic bool show_volume = false;\n'),
+     ("    return DebugState.IsShowingDebugMenuBar();\n", "    return DebugState.IsShowingDebugMenuBar() || MenuDrawn();\n"),
+     ("void ToggleQuitWindow() {\n    show_quit_window = !show_quit_window;\n", "bool MenuShown() {\n    return MenuDrawn();\n}\n\nvoid ToggleQuitWindow() {\n    MenuToggle();\n"),
+     ("            SetWindowFontScale(fps_scale);\n", "            SetWindowFontScale(fps_scale * std::max(1.0f, GetIO().DisplaySize.y / 800.0f)); // to be read from a sofa on a 4K screen too\n"))

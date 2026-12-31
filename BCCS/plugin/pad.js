@@ -163,6 +163,6 @@ function PadField({ game }) {
     if (!pad?.buttons)
         return null;
     const list = Object.entries(pad.buttons).map(([console, own]) => `${console} = ${own.join(" or ")}`).join(" · ");
-    const without = game.platform !== "PS5" || !(game.steam === "unload" || game.steam === "auto" && game.steam_short) ? "" : ". Not while Steam is unloaded, as chosen above: then the buttons are plain ones";
+    const without = !(game.steam === "unload" || game.steam === "auto" && game.steam_short) ? "" : ". Not while Steam is unloaded, as chosen above: then the buttons are plain ones";
     return SP_JSX.jsx(DFL.Field, { label: `${PAD_MADE[game.platform]}, any gamepad works`, description: `${list}. ${PAD_FROM[pad.from]}. Change it in Steam Input: the controller button on the game's page in Steam${without}`, focusable: true });
 }

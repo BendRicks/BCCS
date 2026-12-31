@@ -15,7 +15,7 @@ import tarfile
 import time
 
 FPS = ("own", *map(str, range(30, 65, 5)))  # own: as the game has it. The layer moves the game's limit there if it can
-STEAM = ("lean", "full")  # lean: Steam's memory is squeezed while the game runs (steam_lean.py)
+STEAM = ("lean", "full", "unload")  # lean: Steam's memory is squeezed while the game runs (steam_lean.py); unload: it is stopped (steam_away.sh)
 UPSCALE = ("off", "on", "helix")  # the finished picture brought to a 4K screen: stretched, FSR 1 (../proto/screen), or HelixSR where
 # it is installed and the game lets the layer see how its picture moves (../proto/helix; FSR 1 until then)
 OUT = ("auto", "2160", "1800", "1440")  # rows the upscaler makes. auto: FSR 1 the screen's, HelixSR 1800 and less where the GPU cannot keep up

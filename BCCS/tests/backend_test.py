@@ -275,7 +275,9 @@ async def test():
         a = json.load(open(sys.argv[2])); a["pad"] = plain; json.dump(a, open(sys.argv[2], "w"))
     put(f"{home}/.steam/registry.vdf", b'"Registry"\n{\n"HKCU"\n{\n"Software"\n{\n"Valve"\n{\n"Steam"\n{\n"steamglobal"\n{\n"language"\t"german"\n}\n"language"\t"russian"\n}\n}\n}\n}\n}\n')
     ok("Steam's own language", main.ps4.steam_language(home) == "russian" and main.ps4.steam_language(home + "/none") == "english")
-    ok("Steam beside a PS4 game", (await p.set_ps4_setting("CUSA03173", "steam", "full"))["ok"] and (await p.get_game("CUSA03173"))["steam"] == "full")
+    ok("Steam beside a PS4 game", (await p.set_ps4_setting("CUSA03173", "steam", "full"))["ok"] and (await p.get_game("CUSA03173"))["steam"] == "full"
+       and (await p.set_ps4_setting("CUSA03173", "steam", "unload"))["ok"] and main.ps4.settings(f"{home}/.config/BCCS", "CUSA03173")["steam"] == "unload"
+       and not (await p.set_ps4_setting("CUSA03173", "steam", "keep"))["ok"])
     ok("refused: a PS5 limit", not (await p.set_fps_cap("PPSA00001", "52"))["ok"] and not (await p.set_fps_cap("../x", "55"))["ok"])
     ok("HDR stays when asked to", (await p.set_ps4_setting("CUSA03173", "hdr", "keep"))["ok"] and (await p.get_game("CUSA03173"))["hdr"] == "keep")
     for bad in (("../x", "fps", "60"), ("CUSA03173", "hdr", "1"), ("CUSA03173", "fps", "61"), ("CUSA03173", "fps", "65"), ("CUSA03173", "fps", "0"), ("CUSA03173", "own", "lift"), ("CUSA03173", "x", "60")):

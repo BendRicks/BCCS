@@ -62,7 +62,7 @@ def copy(src, dst, change=None):
 native = lambda t: t.replace("namespace Vulkan", "namespace Native")
 flat = lambda t: t.replace('"../helix/', '"').replace('"../screen/', '"').replace('"ffx/', '"')
 OUT.mkdir(exist_ok=True)
-for f in "presenter.h presenter.cpp rasterizer.h rasterizer.cpp programs.h programs.cpp meta.h shader_info.cpp bcps_drawctl.h bcps_rate.h bcps_huge.h bcps_pad_sdl.h bcps_hook.cpp".split():
+for f in "presenter.h presenter.cpp rasterizer.h rasterizer.cpp programs.h programs.cpp meta.h shader_info.cpp bcps_drawctl.h bcps_rate.h bcps_huge.h bcps_pad_sdl.h bcps_alone.h bcps_menu.h bcps_hook.cpp".split():
     copy(HERE / "native" / f, OUT / f)
 for f in "imgui_core.h imgui_core.cpp imgui_impl_soft.h imgui_impl_soft.cpp texture_manager.h texture_manager.cpp".split():
     copy(HERE / "native" / f, SRC / "imgui/renderer" / f)
