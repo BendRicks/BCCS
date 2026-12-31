@@ -14,8 +14,6 @@ ID=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import bccs_ps4
 [ -n "$ID" ] || { echo "$GAME: no PS4 game"; exit 1; }
 mkdir -p "$T"/{share/shadPS4/home,config/BCCS/ps4}
 [ -e "$T/share/shadPS4/config.json" ] || cp ~/.local/share/shadPS4/{config,users}.json "$T/share/shadPS4/"
-C=true; [ -e /tmp/no-counter ] && C=false # pictures without the counter
-sed -i -E "s/(\"show_fps_counter\": )(true|false)/\1$C/" "$T/share/shadPS4/config.json"
 printf 'fps=%s\nupscale=%s\nout=%s\n' "${FPS:-own}" "${UPSCALE:-off}" "${OUT:-auto}" > "$T/config/BCCS/ps4/$ID"
 [ -n "${LNG:-}" ] && echo "lang=$LNG" >> "$T/config/BCCS/ps4/$ID"
 printf 'BCPS_SHADOW=%s/shadow.log\n%s\n' "$T" "${EXTRA:-}" > "$T/env"

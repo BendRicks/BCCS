@@ -40,6 +40,11 @@
 
 17. The mouse is a finger on the touch pad, so that Steam Input can give one to any pad (native/bcps_pad_sdl.h).
 
+29. "Is the cable in?" is answered with yes, nobody is signed in to PSN, and the console's own windows about PSN and the network are over at once.
+   No connection is made: names are not looked up, HTTP fails as before.
+
+30. The notice over the game about the console's own fonts is a line in the log.
+
 15. A descriptor that cannot be a picture or buffer (left-overs in places the shader does not use) is an empty one.
 
 For comparing: BCPS_FIX_OFF=1 in the environment leaves out the first.
@@ -3028,4 +3033,40 @@ edit("shader_recompiler/ir/passes/resource_patching_pass.cpp",
     }
 
     // Pass 2: Patch instruction args
+"""))
+
+# 29. "Is the cable in?" was answered with no, and games that ask put a window over the whole screen at every start ("The network is disconnected").
+# The answer is yes now, and nobody is signed in to PSN, as on a console without an account. Only this answer: names of servers are still not looked up and
+# HTTP still fails, so no game talks to anybody.
+edit("core/libraries/network/netctl.cpp",
+     ("    if (!EmulatorSettings.IsConnectedToNetwork()) {\n        return ORBIS_NET_CTL_ERROR_NOT_CONNECTED;\n    }\n", ""),
+     ("EmulatorSettings.IsConnectedToNetwork() ? ORBIS_NET_CTL_LINK_CONNECTED\n                                                             : ORBIS_NET_CTL_LINK_DISCONNECTED;", "ORBIS_NET_CTL_LINK_CONNECTED;"),
+     ("    const auto connected = EmulatorSettings.IsConnectedToNetwork();\n", "    constexpr bool connected = true;\n"))
+path = src / "core/libraries/network/net_ctl_obj.cpp"
+text = path.read_text()
+asked = """    const auto event = EmulatorSettings.IsConnectedToNetwork()
+                           ? ORBIS_NET_CTL_EVENT_TYPE_IPOBTAINED
+                           : ORBIS_NET_CTL_EVENT_TYPE_DISCONNECTED;
+"""
+if text.count(asked) != 2:
+    sys.exit("bcps_fixes: net_ctl_obj.cpp: expected twice")
+path.write_text(text.replace(asked, "    constexpr auto event = ORBIS_NET_CTL_EVENT_TYPE_IPOBTAINED;\n"))
+# Some then ask the console to show its own window for "not signed in". Nobody can sign in here, so windows about PSN (0x8055....) and the network
+# (0x8041...., 0x8043....) are over at once, as if OK had been pressed. Every other error is shown as before.
+edit("core/libraries/ime/error_dialog.cpp",
+     ("    const std::string err_message = fmt::format(", """    if (const u32 from = err >> 16; from == 0x8055 || from == 0x8041 || from == 0x8043) {
+        LOG_WARNING(Lib_ErrorDialog, "no window for {:#x}: there is no PSN", err);
+        g_status = Status::FINISHED;
+        return Error::OK;
+    }
+    const std::string err_message = fmt::format("""))
+
+# 30. A notice over the game for half a minute that the console's own fonts are not there: nobody has them, the ones that come with us are used. A line in the log.
+edit("core/libraries/font/font_internal.cpp",
+     ("""        shadNotifications::QueueNotification("WARNING! PS4 system fonts not found.\\n"
+                                             "Using bundled fallback fonts instead.\\n"
+                                             "Text rendering may be inaccurate.",
+                                             30.0f, shadNotifications::position::BottomRight,
+                                             shadNotifications::stockIcons::shadPS4);
+""", """        LOG_WARNING(Lib_Font, "the console's own fonts are not there, the bundled ones are used");
 """))

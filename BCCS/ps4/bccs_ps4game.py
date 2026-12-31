@@ -221,7 +221,9 @@ def _write_config(user, normal, lang):
             break
         except (OSError, ValueError):
             continue
-    c.setdefault("General", {})["console_language"] = LANG[lang]
+    general = c.setdefault("General", {})
+    general["console_language"] = LANG[lang]
+    general["show_fps_counter"] = bool(os.environ.get("BCCS_COUNTER"))  # SteamOS has one, a switch in its own menu
     gpu = c.setdefault("GPU", {})
     gpu["dump_shaders"] = False
     # BCPS writes what the GPU made back to the game itself.

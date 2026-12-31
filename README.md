@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.17.4-3b82f6" alt="Download 1.17.4"></a>
+  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.17.6-3b82f6" alt="Download 1.17.6"></a>
   <img src="https://img.shields.io/badge/SteamOS-Decky%20plugin-1a9fff?logo=steamdeck&logoColor=white" alt="SteamOS, Decky plugin">
   <img src="https://img.shields.io/badge/GPU-gfx1013-ed1c24?logo=amd&logoColor=white" alt="GPU gfx1013">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-7c3aed" alt="License: GPL-2.0"></a>
@@ -69,7 +69,7 @@ On PS5, The Last of Us Part II Remastered runs at 60 fps through its first level
 
 You need a BC-250 with SteamOS and [Decky Loader](https://decky.xyz).
 
-1. Download `BCCS-1.17.4.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
+1. Download `BCCS-1.17.6.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
 2. Decky settings > General > turn on **Developer mode**
 3. Decky settings > Developer > **Install Plugin from ZIP File**
 4. Open BCCS and wait a minute while it unpacks. Press **Install HelixSR** if you want FSR 4 and frame generation

@@ -101,6 +101,11 @@ Use a USB 3 port (blue). Over USB 2 large games take minutes to load.
 | PS4 logs | `~/.local/share/BCCS/logs`; `refused.log` says why a game did not start |
 | PS5 saves and logs | `~/.local/share/KytyPS5-Native` |
 | HelixSR | `~/.local/share/BCCS/helix` |
+| Your own PS4's fonts (optional) | `~/.local/share/BCCS/ps4-data/user/fonts` |
 | PS4 layer | `~/.local/share/BCCS/ps4` |
+
+Some PS4 games write text with the console's own fonts. Those belong to Sony, so BCCS comes with free Noto fonts instead. If you have dumped the fonts of your own PS4, copy the files to the folder above and games use them.
+
+For a frame rate counter use the performance overlay in the SteamOS quick access menu.
 
 Removing a game from its folder removes its shortcut. Put it back and the shortcut returns.

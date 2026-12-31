@@ -12,6 +12,7 @@ BCCS as a whole is **GPL-2.0-only** ([LICENSE](../LICENSE)), because it contains
 | AMD FidelityFX headers, FSR 1 | MIT | [`proto/helix/ffx`](../proto/helix/ffx), shadPS4 |
 | SPIRV-Tools | Apache-2.0 | upstream |
 | glibc, libstdc++, libgcc | LGPL-2.1-or-later; GPL-3.0 with the runtime exception | Arch Linux packages, versions in `licenses/SOURCES.txt` |
+| Noto fonts | OFL-1.1 | shadPS4 |
 | fmt, SDL3, Dear ImGui, zstd, xxHash and others | MIT, zlib, BSD | upstream |
 
 ## HelixSR
