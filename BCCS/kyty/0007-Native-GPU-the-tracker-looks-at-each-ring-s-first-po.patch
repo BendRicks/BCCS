@@ -1,0 +1,712 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:28:34 +0100
+Subject: [PATCH 07/11] Native GPU: the tracker looks at each ring's first
+ point, not at all of a frame's
+
+At every end-of-pipe interrupt the tracker walked the one list of all outstanding points, some thousands, and took the
+passed ones out of its middle, with the lock held that the label pipeline needs to queue the next piece. Now each ring
+has its queue. The labels' writes go to one flat table instead of a node each in two std::unordered_map (a fifth of the
+pipeline's thread), and a compute queue whose REWIND the title sets valid goes on before the pipeline's next job.
+
+The Last of Us Part II on the BC-250, one recorded route: 56.4 to 59.9 fps, frames over 25 ms 11.7 to 0.1 %, a graphics
+buffer's latency 12.3 to 7.3 ms.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/native_gpu/nativeGpu.cmake  |   9 +
+ src/graphics/native_gpu/nativeLabelMap.h | 201 +++++++++++++++++++++++
+ src/graphics/native_gpu/nativeShadow.cpp | 121 +++++++-------
+ tests/NativeGpuLabelMapTests.cpp         | 135 +++++++++++++++
+ 4 files changed, 408 insertions(+), 58 deletions(-)
+ create mode 100644 src/graphics/native_gpu/nativeLabelMap.h
+ create mode 100644 tests/NativeGpuLabelMapTests.cpp
+
+diff --git a/src/graphics/native_gpu/nativeGpu.cmake b/src/graphics/native_gpu/nativeGpu.cmake
+index 28beeb4e..b682a7d2 100644
+--- a/src/graphics/native_gpu/nativeGpu.cmake
++++ b/src/graphics/native_gpu/nativeGpu.cmake
+@@ -124,6 +124,15 @@ if(BUILD_TESTING)
+ 	add_dependencies(kyty_tests native_gpu_jobs_ahead_tests)
+ endif()
+ 
++# The label pipeline's table of labels and its queues of points (nativeLabelMap.h).
++add_executable(native_gpu_label_map_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/NativeGpuLabelMapTests.cpp")
++target_include_directories(native_gpu_label_map_tests PRIVATE ${inc_headers})
++
++if(BUILD_TESTING)
++	add_test(NAME native_gpu_label_map COMMAND $<TARGET_FILE:native_gpu_label_map_tests>)
++	add_dependencies(kyty_tests native_gpu_label_map_tests)
++endif()
++
+ # Compute buffers cut at a REWIND the title has not set valid yet (nativeRewindHolds.h): synthetic packets, CPU only.
+ add_executable(native_gpu_rewind_holds_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/NativeGpuRewindHoldsTests.cpp"
+diff --git a/src/graphics/native_gpu/nativeLabelMap.h b/src/graphics/native_gpu/nativeLabelMap.h
+new file mode 100644
+index 00000000..d7fdc703
+--- /dev/null
++++ b/src/graphics/native_gpu/nativeLabelMap.h
+@@ -0,0 +1,201 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <utility>
++#include <vector>
++
++namespace Libs::Graphics::NativeGpu {
++
++// What the label pipeline knows of a label, by its guest address (not 0). A title writes thousands of labels a frame and
++// each is noted here as its piece goes out: one array with the keys apart, no allocation a label. A pointer from Find or
++// a reference from At lives until the next At or Erase.
++template <typename Value>
++class LabelMap {
++public:
++	[[nodiscard]] size_t Size() const { return m_size; }
++
++	[[nodiscard]] Value* Find(uint64_t addr) {
++		if (m_size == 0) {
++			return nullptr;
++		}
++		for (size_t i = Home(addr);; i = Next(i)) {
++			if (m_keys[i] == addr) {
++				return &m_values[i];
++			}
++			if (m_keys[i] == 0) {
++				return nullptr;
++			}
++		}
++	}
++
++	// The label's value, a default one when it was not there.
++	[[nodiscard]] Value& At(uint64_t addr) {
++		if ((m_size + 1) * 2 > m_keys.size()) {
++			Grow(std::max<size_t>(MIN_SLOTS, m_keys.size() * 2));
++		}
++		for (size_t i = Home(addr);; i = Next(i)) {
++			if (m_keys[i] == addr) {
++				return m_values[i];
++			}
++			if (m_keys[i] == 0) {
++				m_keys[i]   = addr;
++				m_values[i] = Value {};
++				m_size++;
++				return m_values[i];
++			}
++		}
++	}
++
++	void Erase(uint64_t addr) {
++		Value* found = Find(addr);
++		if (found == nullptr) {
++			return;
++		}
++		// Those behind it that it kept from their place move up: no marks of erased ones to walk over.
++		size_t hole = static_cast<size_t>(found - m_values.data());
++		for (size_t i = Next(hole); m_keys[i] != 0; i = Next(i)) {
++			if (((i - Home(m_keys[i])) & Mask()) >= ((i - hole) & Mask())) {
++				m_keys[hole]   = m_keys[i];
++				m_values[hole] = std::move(m_values[i]);
++				hole           = i;
++			}
++		}
++		m_keys[hole] = 0;
++		m_size--;
++	}
++
++	// Forgets those `gone` says so of.
++	template <typename Gone>
++	void EraseIf(Gone gone) {
++		std::vector<std::pair<uint64_t, Value>> left;
++		left.reserve(m_size);
++		for (size_t i = 0; i < m_keys.size(); i++) {
++			if (m_keys[i] != 0 && !gone(m_values[i])) {
++				left.emplace_back(m_keys[i], std::move(m_values[i]));
++			}
++		}
++		Clear();
++		for (auto& [addr, value]: left) {
++			At(addr) = std::move(value);
++		}
++	}
++
++	void Clear() {
++		std::fill(m_keys.begin(), m_keys.end(), 0);
++		m_size = 0;
++	}
++
++private:
++	static constexpr size_t MIN_SLOTS = 1024;
++
++	[[nodiscard]] size_t Mask() const { return m_keys.size() - 1; }
++	[[nodiscard]] size_t Next(size_t i) const { return (i + 1) & Mask(); }
++	[[nodiscard]] size_t Home(uint64_t addr) const {
++		return static_cast<size_t>(((addr >> 2u) * 0x9E3779B97F4A7C15ull) >> (64 - std::countr_zero(m_keys.size())));
++	}
++
++	void Grow(size_t slots) {
++		std::vector<uint64_t> keys(slots, 0);
++		std::vector<Value>    values(slots);
++		keys.swap(m_keys);
++		values.swap(m_values);
++		m_size = 0;
++		for (size_t i = 0; i < keys.size(); i++) {
++			if (keys[i] != 0) {
++				At(keys[i]) = std::move(values[i]);
++			}
++		}
++	}
++
++	std::vector<uint64_t> m_keys; // 0: free
++	std::vector<Value>    m_values;
++	size_t                m_size = 0;
++};
++
++// The points the GPU has not passed yet, for the thread that runs them: in order within a ring (Entry::slot, below
++// RINGS), rings apart. A look at them reads the first of each ring that has one, not all of a frame's.
++template <typename Entry>
++class TrackQueues {
++public:
++	static constexpr uint32_t RINGS = 64;
++
++	[[nodiscard]] bool Empty() const { return m_rings == 0; }
++	[[nodiscard]] bool Has(uint32_t ring) const { return (m_rings >> (ring % RINGS) & 1u) != 0; }
++
++	void Push(Entry&& entry) {
++		const uint32_t ring = entry.slot % RINGS;
++		m_queues[ring].push_back({m_next++, std::move(entry)});
++		m_rings |= uint64_t {1} << ring;
++	}
++
++	// Moves those `reached` to the end of `to`, a ring's up to its first that is not, all in the order they came.
++	template <typename Reached>
++	void Take(std::vector<Entry>* to, Reached reached) {
++		m_taken.clear();
++		for (uint64_t rings = m_rings; rings != 0; rings &= rings - 1) {
++			const auto ring  = static_cast<uint32_t>(std::countr_zero(rings));
++			auto&      queue = m_queues[ring];
++			while (!queue.empty() && reached(std::as_const(queue.front().entry))) {
++				m_taken.push_back(std::move(queue.front()));
++				queue.pop_front();
++			}
++			if (queue.empty()) {
++				m_rings &= ~(uint64_t {1} << ring);
++			}
++		}
++		std::sort(m_taken.begin(), m_taken.end(), [](const Item& a, const Item& b) { return a.order < b.order; });
++		for (Item& item: m_taken) {
++			to->push_back(std::move(item.entry));
++		}
++		m_taken.clear();
++	}
++
++	// The one that came first. Not Empty().
++	[[nodiscard]] Entry& Oldest() {
++		Item* oldest = nullptr;
++		for (uint64_t rings = m_rings; rings != 0; rings &= rings - 1) {
++			Item& front = m_queues[std::countr_zero(rings)].front();
++			if (oldest == nullptr || front.order < oldest->order) {
++				oldest = &front;
++			}
++		}
++		return oldest->entry;
++	}
++
++	// Whether the first of any ring is `reached`.
++	template <typename Reached>
++	[[nodiscard]] bool AnyFirst(Reached reached) const {
++		for (uint64_t rings = m_rings; rings != 0; rings &= rings - 1) {
++			if (reached(m_queues[std::countr_zero(rings)].front().entry)) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	// Each ring that has points: visit(its first, how many).
++	template <typename Visit>
++	void ForRings(Visit visit) const {
++		for (uint64_t rings = m_rings; rings != 0; rings &= rings - 1) {
++			const auto& queue = m_queues[std::countr_zero(rings)];
++			visit(queue.front().entry, queue.size());
++		}
++	}
++
++private:
++	struct Item {
++		uint64_t order = 0;
++		Entry    entry;
++	};
++	std::array<std::deque<Item>, RINGS> m_queues;
++	std::vector<Item>                   m_taken;
++	uint64_t                            m_rings = 0; // those with a point
++	uint64_t                            m_next  = 0;
++};
++
++} // namespace Libs::Graphics::NativeGpu
+diff --git a/src/graphics/native_gpu/nativeShadow.cpp b/src/graphics/native_gpu/nativeShadow.cpp
+index 93d0f2ad..4395995a 100644
+--- a/src/graphics/native_gpu/nativeShadow.cpp
++++ b/src/graphics/native_gpu/nativeShadow.cpp
+@@ -4,6 +4,7 @@
+ #include "graphics/native_gpu/nativeJobsAhead.h"
+ #include "graphics/native_gpu/nativePm4.h"
+ #include "graphics/native_gpu/nativeRecord.h"
++#include "graphics/native_gpu/nativeLabelMap.h"
+ #include "graphics/native_gpu/nativeRewindHolds.h"
+ #include "graphics/native_gpu/nativeSafeForms.h"
+ #include "graphics/native_gpu/nativeSubmit.h" // KYTY_GEM_BACKING_SUPPORTED + NativeSubmitter
+@@ -112,6 +113,9 @@ std::atomic<uint64_t>        g_rewind_hle_wakes {0};
+ // The same for the compute queues that wait for one each (RewindHolds); a queue past the last place is only polled.
+ std::array<std::atomic<const uint32_t*>, 16> g_rewind_waited_acb {};
+ std::atomic<uint64_t>                        g_rewind_acb_stops {0};
++// One of those was set valid: its queue goes on before the worker's next job (LabelPipeline::ResumeSet), and the scan of a
++// graphics buffer ends its part there. What the rest of such a buffer does is often what the graphics queue waits for.
++std::atomic<bool> g_rewind_acb_set {false};
+ std::atomic<uint64_t> g_dcb_guest_dw {0};
+ std::atomic<uint64_t> g_dcb_queued_us {0};
+ // Compute buffers through the label pipeline since the last flip report: how many, how long they sat queued before the
+@@ -7108,7 +7112,9 @@ private:
+ 			opt.gpu_wrote = [this](uint64_t lo, uint64_t hi) {
+ 				return m_passthrough_written.First(lo, hi, m_dcb_scan.finished);
+ 			};
+-			opt.part = [this] { return m_passthrough_parts_on && StreamDryLocked(); };
++			opt.part = [this] {
++				return m_passthrough_parts_on && (g_rewind_acb_set.load(std::memory_order_relaxed) || StreamDryLocked());
++			};
+ 			d.open   = d.scan.Begin(reinterpret_cast<uint64_t>(guest.data()), static_cast<uint32_t>(guest.size()), std::move(opt));
+ 		} else {
+ 			d.open = d.scan.Next();
+@@ -9018,15 +9024,15 @@ private:
+ 	// The latest write to `addr` in the ring whose segment the GPU has not finished yet (after that,
+ 	// guest memory says more), or nullptr.
+ 	const RingWrite* PendingRingWrite(uint64_t addr) {
+-		auto it = m_ring.find(addr);
+-		if (it == m_ring.end()) {
++		const RingWrite* w = m_ring.Find(addr);
++		if (w == nullptr) {
+ 			return nullptr;
+ 		}
+-		if (Shadow::Instance().Reached(it->second.landed, it->second.slot)) {
+-			m_ring.erase(it);
++		if (Shadow::Instance().Reached(w->landed, w->slot)) {
++			m_ring.Erase(addr);
+ 			return nullptr;
+ 		}
+-		return &it->second;
++		return w;
+ 	}
+ 
+ 	void Work() {
+@@ -9100,6 +9106,7 @@ private:
+ 			bool round_work = ResumeCompute();
+ 			while (!m_round.empty()) {
+ 				round_work = true;
++				ResumeSet();
+ 				// Out of the deque first: ForwardComputeAhead takes jobs from the middle of it.
+ 				Job job = std::move(m_round.front());
+ 				m_round.pop_front();
+@@ -9224,8 +9231,17 @@ private:
+ 		PublishAcbHolds();
+ 	}
+ 
++	// Between two jobs: ResumeCompute when the title has set a REWIND since.
++	void ResumeSet() {
++		if (g_rewind_acb_set.load(std::memory_order_relaxed)) {
++			(void)ResumeCompute();
++		}
++	}
++
+ 	// The compute queues whose REWIND the title has set valid go on; true when one did.
+ 	bool ResumeCompute() {
++		g_rewind_acb_set.store(false, std::memory_order_relaxed);
++		std::atomic_thread_fence(std::memory_order_seq_cst); // before the looks at the REWINDs
+ 		if (m_acb_holds.Empty()) {
+ 			return false;
+ 		}
+@@ -9459,6 +9475,7 @@ private:
+ 	void ForwardComputeAhead(uint32_t gfx_queue) {
+ 		static const bool on = !EnvIs("KYTY_NATIVE_GPU_ACB_AHEAD", "0");
+ 		if (!on || !m_acb_rings || !AllWaitsOnGpu()) {
++			g_rewind_acb_set.store(false, std::memory_order_relaxed); // no more parts for it; the worker's next round looks
+ 			return;
+ 		}
+ 		if (ResumeCompute()) {
+@@ -9477,6 +9494,7 @@ private:
+ 		g_acb_ahead.fetch_add(ahead.size(), std::memory_order_relaxed);
+ 		const double picked = NowSecShadow();
+ 		for (Job& job: ahead) {
++			ResumeSet();
+ 			ForwardCompute(std::move(job), picked);
+ 		}
+ 		m_forwarding = gfx_queue;
+@@ -9560,12 +9578,12 @@ private:
+ 			same       = w->slot == slot;
+ 			submitted  = Submitted(*w);
+ 			gfx_writer = m_early_waits && !Shadow::GfxSlot(slot) && Shadow::GfxSlot(w->slot);
+-		} else if (auto last = m_last_write.find(wait.addr); last != m_last_write.end() && last->second.second > p.made) {
++		} else if (const auto* last = m_last_write.Find(wait.addr); last != nullptr && last->second > p.made) {
+ 			// A write emitted after this waiter was forwarded has already landed. On PS5 the waiting
+ 			// queue would have seen it, even if the title has reset the label since (a title does that
+ 			// when a level loads, faster than a held piece is looked at again): the wait is met.
+ 			uint64_t v = 0;
+-			if (last->second.first.Covers(wait.addr, wait.wide, &v, wait.mask) == 1 && wait.Met(v)) {
++			if (last->first.Covers(wait.addr, wait.wide, &v, wait.mask) == 1 && wait.Met(v)) {
+ 				return Release::Observed;
+ 			}
+ 		}
+@@ -9898,7 +9916,8 @@ private:
+ 		}
+ 		const uint32_t     slot = SlotOf(queue);
+ 		const uint64_t     slot_prev = m_slot_seq[slot]; // the ring's point before this piece (KYTY_NATIVE_GPU_AUDIT)
+-		std::vector<Entry> entries;
++		std::vector<Entry>& entries = m_emit_entries;
++		entries.clear();
+ 		uint32_t           packet  = ~0u;
+ 		const bool         relayed = Shadow::Instance().IrqEvent() != 0 && Shadow::Instance().IrqRelayed(slot);
+ 		m_relay.clear();
+@@ -9922,8 +9941,10 @@ private:
+ 				default: return true;
+ 			}
+ 		};
+-		std::vector<uint8_t>  raise(p.seg.points.size(), every ? 1u : 0u);
+-		std::vector<uint64_t> point_seq(p.seg.points.size(), 0); // for WaitCond::point
++		std::vector<uint8_t>&  raise     = m_emit_raise;
++		std::vector<uint64_t>& point_seq = m_emit_point_seq; // for WaitCond::point
++		raise.assign(p.seg.points.size(), every ? 1u : 0u);
++		point_seq.assign(p.seg.points.size(), 0);
+ 		if (!every) {
+ 			// Points sharing a packet share its interrupt: it raises one when any of them is prompt.
+ 			for (size_t i = 0, from = 0; i < p.seg.points.size(); i++) {
+@@ -9975,8 +9996,8 @@ private:
+ 		if (audit) {
+ 			AuditWaitsOf(queue, slot, slot_prev, p, how, entries, audit_now);
+ 		}
+-		if (m_last_write.size() > 65536) {
+-			m_last_write.clear();
++		if (m_last_write.Size() > 65536) {
++			m_last_write.Clear();
+ 		}
+ 		m_emits.fetch_add(1, std::memory_order_relaxed);
+ 		// Who writes a label matters only to a wait that may be held on the CPU. With every wait on the
+@@ -9991,27 +10012,25 @@ private:
+ 			if (!holds_possible) {
+ 				continue;
+ 			}
+-			m_last_write[w.addr] = {w, m_emits.load(std::memory_order_relaxed)};
++			m_last_write.At(w.addr) = {w, m_emits.load(std::memory_order_relaxed)};
+ 			if (w.span_dw > 2) { // a block of data: each dword touched, its value unknown here
+ 				for (uint32_t i = 0; i < std::min<uint32_t>(w.span_dw, 64u); i++) {
+-					m_ring[w.addr + 4ull * i] = RingWrite {LabelWrite {w.addr + 4ull * i, 0, false, w.gpu, false}, m_seq, slot, m_batch};
++					m_ring.At(w.addr + 4ull * i) = RingWrite {LabelWrite {w.addr + 4ull * i, 0, false, w.gpu, false}, m_seq, slot, m_batch};
+ 				}
+ 				continue;
+ 			}
+-			m_ring[w.addr] = RingWrite {w, m_seq, slot, m_batch};
++			m_ring.At(w.addr) = RingWrite {w, m_seq, slot, m_batch};
+ 			if (w.wide) {
+-				m_ring[w.addr + 4] =
++				m_ring.At(w.addr + 4) =
+ 				    RingWrite {LabelWrite {w.addr + 4, w.value >> 32u, w.known, w.gpu, false}, m_seq, slot, m_batch};
+ 			}
+ 		}
+ 		// Forget writes that have landed once the map is large. The next sweep waits for it to double:
+ 		// writes of a queue that waits on the GPU for long (a KFD queue) stay, and sweeping all of them
+ 		// at every emit took most of this thread in heavier levels.
+-		if (m_ring.size() > m_ring_sweep_at) {
+-			for (auto it = m_ring.begin(); it != m_ring.end();) {
+-				it = Shadow::Instance().Reached(it->second.landed, it->second.slot) ? m_ring.erase(it) : std::next(it);
+-			}
+-			m_ring_sweep_at = std::max<size_t>(16384, m_ring.size() * 2);
++		if (m_ring.Size() > m_ring_sweep_at) {
++			m_ring.EraseIf([](const RingWrite& w) { return Shadow::Instance().Reached(w.landed, w.slot); });
++			m_ring_sweep_at = std::max<size_t>(16384, m_ring.Size() * 2);
+ 		}
+ 		if (!p.ib.empty()) {
+ 			// The forwarded IB passed the packet check; KYTY_NATIVE_GPU_VALIDATE=2 checks the patched one too.
+@@ -10055,7 +10074,7 @@ private:
+ 		}
+ 		std::lock_guard<std::mutex> lock(m_track_mutex);
+ 		for (auto& e: entries) {
+-			m_entries.push_back(std::move(e));
++			m_entries.Push(std::move(e));
+ 		}
+ 		m_track_cv.notify_one();
+ 	}
+@@ -10074,27 +10093,17 @@ private:
+ 			double             scan_to   = 0.0;
+ 			{
+ 				std::unique_lock<std::mutex> lock(m_track_mutex);
+-				if (m_entries.empty() && busy_since != 0.0) {
++				if (m_entries.Empty() && busy_since != 0.0) {
+ 					Shadow::Instance().AddGpuBusy(NowSecShadow() - busy_since);
+ 					busy_since = 0.0;
+ 				}
+-				m_track_cv.wait(lock, [this] { return !m_entries.empty(); });
++				m_track_cv.wait(lock, [this] { return !m_entries.Empty(); });
+ 				busy_since = busy_since == 0.0 ? NowSecShadow() : busy_since;
+ 				scan_from  = audit ? NowSecShadow() : 0.0;
+ 				// In order within a ring, independently across rings: a compute queue waiting on the GPU
+ 				// for a label (a KFD queue does, as on PS5) must not hold up the gfx ring's points, whose
+ 				// end-of-frame events are what lets the title submit the buffer that writes that label.
+-				uint64_t blocked = 0; // rings with a point not reached yet
+-				for (auto it = m_entries.begin(); it != m_entries.end();) {
+-					const uint64_t bit = 1ull << (it->slot & 63u);
+-					if ((blocked & bit) == 0 && (!m_native || m_drain || Shadow::Instance().Reached(it->seq, it->slot))) {
+-						ready.push_back(std::move(*it));
+-						it = m_entries.erase(it);
+-					} else {
+-						blocked |= bit;
+-						++it;
+-					}
+-				}
++				m_entries.Take(&ready, [this](const Entry& e) { return !m_native || m_drain || Shadow::Instance().Reached(e.seq, e.slot); });
+ 				scan_to = audit ? NowSecShadow() : 0.0;
+ 			}
+ 			if (audit) {
+@@ -10130,7 +10139,7 @@ private:
+ 				// and everything outstanding runs.
+ 				const uint32_t stuck_slot = [&] {
+ 					std::lock_guard<std::mutex> lock(m_track_mutex);
+-					return m_entries.empty() ? 0u : m_entries.front().slot;
++					return m_entries.Empty() ? 0u : m_entries.Oldest().slot;
+ 				}();
+ 				// This ring's own fence, not the other ring's. A compute wait must not be declared
+ 				// idle because the gfx ring has finished, or the other way around.
+@@ -10142,19 +10151,15 @@ private:
+ 					// Every ring's outstanding points: how many, the first one's sequence, and where its
+ 					// tracker is, so a stall shows which ring the rest wait behind.
+ 					std::lock_guard<std::mutex> lock(m_track_mutex);
+-					std::map<uint32_t, std::pair<size_t, uint64_t>> per_slot;
+-					for (const auto& e: m_entries) {
+-						auto [it, fresh] = per_slot.try_emplace(e.slot, 0, e.seq);
+-						it->second.first++;
+-					}
+-					for (const auto& [s, v]: per_slot) {
+-						std::fprintf(stderr, "native shadow:   slot %u: %zu points outstanding, first seq %llu, tracker at %u\n", s, v.first,
+-						             static_cast<unsigned long long>(v.second), Shadow::Instance().TrackerValue(s));
+-					}
++					m_entries.ForRings([](const Entry& first, size_t n) {
++						std::fprintf(stderr, "native shadow:   slot %u: %zu points outstanding, first seq %llu, tracker at %u\n", first.slot, n,
++						             static_cast<unsigned long long>(first.seq), Shadow::Instance().TrackerValue(first.slot));
++					});
+ 				}
+ 				std::lock_guard<std::mutex> lock(m_track_mutex);
+-				if (idle && !m_entries.empty()) {
+-					m_entries.front().seq = Shadow::Instance().TrackerValue(m_entries.front().slot);
++				if (idle && !m_entries.Empty()) {
++					Entry& oldest = m_entries.Oldest();
++					oldest.seq    = Shadow::Instance().TrackerValue(oldest.slot);
+ 				} else {
+ 					m_drain = true;
+ 				}
+@@ -10182,19 +10187,15 @@ private:
+ 			uint32_t slot = 0;
+ 			{
+ 				std::lock_guard<std::mutex> lock(m_track_mutex);
+-				if (!m_entries.empty()) {
+-					slot = std::any_of(m_entries.begin(), m_entries.end(), [](const Entry& e) { return e.slot == 0; })
+-					           ? 0u
+-					           : m_entries.front().slot;
++				if (!m_entries.Empty()) {
++					slot = m_entries.Has(0) ? 0u : m_entries.Oldest().slot;
+ 				}
+ 			}
+ 			Shadow::Instance().WaitSlotBrief(slot, 0.002);
+ 			bool pending = false;
+ 			{
+ 				std::lock_guard<std::mutex> lock(m_track_mutex);
+-				pending = !m_entries.empty() && std::none_of(m_entries.begin(), m_entries.end(), [](const Entry& e) {
+-					          return Shadow::Instance().Reached(e.seq, e.slot);
+-				          });
++				pending = !m_entries.Empty() && !m_entries.AnyFirst([](const Entry& e) { return Shadow::Instance().Reached(e.seq, e.slot); });
+ 			}
+ 			if (pending) {
+ 				struct timespec nap = {0, 1000000};
+@@ -10445,7 +10446,7 @@ private:
+ 	uint32_t                                m_forwarding = 0;
+ 	uint64_t                                m_held        = 0;
+ 	uint32_t                                m_pending_dumps = 0; // NoteStaleHold's queue dumps so far
+-	std::unordered_map<uint64_t, std::pair<LabelWrite, uint64_t>> m_last_write; // label -> its last write emitted, and when
++	LabelMap<std::pair<LabelWrite, uint64_t>> m_last_write; // label -> its last write emitted, and when
+ 	std::atomic<uint64_t>                   m_emits {0}; // Emit calls so far (the worker's; the ACB thread reads it)
+ 	mutable std::mutex                      m_slot_mutex;  // m_queue_index
+ 	mutable std::map<uint32_t, uint32_t>    m_queue_index; // guest compute queue -> its KFD queue index (SlotOf)
+@@ -10462,7 +10463,7 @@ private:
+ 	std::vector<uint32_t>                   m_flip_ahead;          // the flip releases put into a batch (FlipsAhead)
+ 	bool                                    m_direct_open = false; // a direct frame's stream is open (Work)
+ 	double                                  m_job_avail   = 0.0;   // Job::avail of the buffer being forwarded
+-	std::unordered_map<uint64_t, RingWrite> m_ring; // label -> the latest write emitted into the ring
++	LabelMap<RingWrite>                     m_ring; // label -> the latest write emitted into the ring
+ 	size_t                                  m_ring_sweep_at = 16384; // m_ring size that triggers its next sweep
+ 	uint64_t                                m_batch = 1; // the batch being appended to (RingWrite::batch)
+ 	uint64_t                                m_released_native   = 0;
+@@ -10482,7 +10483,10 @@ private:
+ 	// Tracker side.
+ 	std::mutex                              m_track_mutex;
+ 	std::condition_variable                 m_track_cv;
+-	std::deque<Entry>                       m_entries;
++	TrackQueues<Entry>                      m_entries;
++	std::vector<Entry>                      m_emit_entries; // Emit's, kept for their memory
++	std::vector<uint8_t>                    m_emit_raise;
++	std::vector<uint64_t>                   m_emit_point_seq;
+ 	bool                                    m_drain = false;
+ 	std::deque<std::vector<uint32_t>>       m_tails;
+ 	std::map<uint32_t, uint64_t>            m_flip_marks; // FlipMark token -> the EOP flip order when the GPU reached it
+@@ -10687,6 +10691,7 @@ void ShadowRewindSet(const uint32_t* cmd) {
+ 		}
+ 		if (at == cmd) {
+ 			g_rewind_hle_wakes.fetch_add(1, std::memory_order_relaxed);
++			g_rewind_acb_set.store(true, std::memory_order_release);
+ 			LabelPipeline::Instance().WakeForRewind();
+ 			break;
+ 		}
+diff --git a/tests/NativeGpuLabelMapTests.cpp b/tests/NativeGpuLabelMapTests.cpp
+new file mode 100644
+index 00000000..0b37c4df
+--- /dev/null
++++ b/tests/NativeGpuLabelMapTests.cpp
+@@ -0,0 +1,135 @@
++#include "graphics/native_gpu/nativeLabelMap.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <random>
++#include <unordered_map>
++#include <vector>
++
++using Libs::Graphics::NativeGpu::LabelMap;
++using Libs::Graphics::NativeGpu::TrackQueues;
++
++namespace {
++
++void Check(bool value, const char* message) {
++	if (!value) {
++		std::fprintf(stderr, "NativeGpuLabelMapTests: failed: %s\n", message);
++		std::abort();
++	}
++}
++
++// The map against std::unordered_map, on few enough labels that they meet in the table all the time.
++void TestMap(uint32_t seed, uint32_t labels, uint64_t stride) {
++	std::mt19937                       random(seed);
++	LabelMap<int>                      map;
++	std::unordered_map<uint64_t, int>  want;
++	const auto                         label = [&] { return 0x114000000ull + stride * (random() % labels); };
++	for (int step = 0; step < 200000; step++) {
++		const uint64_t a = label();
++		switch (random() % 8) {
++			case 0:
++			case 1:
++			case 2:
++				map.At(a) = step;
++				want[a]   = step;
++				break;
++			case 3:
++			case 4:
++				map.Erase(a);
++				want.erase(a);
++				break;
++			default: {
++				const int* got = map.Find(a);
++				const auto it  = want.find(a);
++				Check((got != nullptr) == (it != want.end()), "a label is there or not");
++				Check(got == nullptr || *got == it->second, "a label's value");
++			}
++		}
++		if (random() % 20000 == 0) {
++			map.EraseIf([](int v) { return v % 3 == 0; });
++			std::erase_if(want, [](const auto& e) { return e.second % 3 == 0; });
++		}
++		if (random() % 50000 == 0) {
++			map.Clear();
++			want.clear();
++		}
++		Check(map.Size() == want.size(), "the size");
++	}
++	for (const auto& [a, v]: want) {
++		const int* got = map.Find(a);
++		Check(got != nullptr && *got == v, "all labels at the end");
++	}
++}
++
++struct Point {
++	uint64_t seq  = 0;
++	uint32_t slot = 0;
++	int      id   = 0;
++};
++
++// The queues against one list of all points, walked as the tracker did: in order within a ring, a ring stopped at its
++// first point not reached.
++void TestQueues(uint32_t seed) {
++	std::mt19937       random(seed);
++	TrackQueues<Point> queues;
++	std::deque<Point>  want;
++	uint64_t           passed[33] = {};
++	uint64_t           seq        = 0;
++	int                id         = 0;
++	for (int step = 0; step < 100000; step++) {
++		if (random() % 2 == 0) {
++			const uint32_t slot = random() % 33;
++			for (uint32_t n = random() % 6; n != 0; n--) {
++				const Point p {random() % 4 == 0 ? seq : ++seq, slot, id++};
++				want.push_back(p);
++				queues.Push(Point {p});
++			}
++		}
++		if (random() % 3 == 0) {
++			passed[random() % 33] = seq - std::min<uint64_t>(seq, random() % 40);
++		}
++		const auto reached = [&](const Point& p) { return p.seq <= passed[p.slot]; };
++		Check(queues.Empty() == want.empty(), "empty");
++		if (!want.empty()) {
++			Check(queues.Oldest().id == want.front().id, "the oldest");
++			Check(queues.Has(want.front().slot), "a ring with points");
++		}
++		std::vector<Point> got, expect;
++		bool               first_reached = false;
++		uint64_t           blocked       = 0;
++		for (auto it = want.begin(); it != want.end();) {
++			const uint64_t bit = 1ull << it->slot;
++			if ((blocked & bit) == 0 && reached(*it)) {
++				first_reached = true;
++				expect.push_back(*it);
++				it = want.erase(it);
++			} else {
++				blocked |= bit;
++				++it;
++			}
++		}
++		Check(queues.AnyFirst(reached) == first_reached, "a first point reached");
++		queues.Take(&got, reached);
++		Check(got.size() == expect.size(), "how many are taken");
++		for (size_t i = 0; i < got.size(); i++) {
++			Check(got[i].id == expect[i].id, "their order");
++		}
++		size_t left = 0;
++		queues.ForRings([&](const Point&, size_t n) { left += n; });
++		Check(left == want.size(), "how many stay");
++	}
++}
++
++} // namespace
++
++int main() {
++	TestMap(1, 40, 4);
++	TestMap(2, 3000, 4);
++	TestMap(3, 3000, 0xC480);
++	TestMap(4, 60000, 8);
++	TestQueues(5);
++	TestQueues(6);
++	std::fprintf(stderr, "NativeGpuLabelMapTests: all passed\n");
++	return 0;
++}
+-- 
+2.55.0
+

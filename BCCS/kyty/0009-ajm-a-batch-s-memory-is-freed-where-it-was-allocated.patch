@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:28:34 +0100
+Subject: [PATCH 09/11] ajm: a batch's memory is freed where it was allocated
+
+The workers freed the jobs a title's thread had built, all at once, and queued on the allocator's locks on the title's
+CPUs. The batch keeps its finished chains until it is waited for.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/libs/ajm.cpp | 32 ++++++++++++++++++++++----------
+ 1 file changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/src/libs/ajm.cpp b/src/libs/ajm.cpp
+index 31ad7bda..8489cb33 100644
+--- a/src/libs/ajm.cpp
++++ b/src/libs/ajm.cpp
+@@ -691,12 +691,29 @@ struct AjmJob {
+ 	std::function<void(AjmInstanceState*)> run;
+ };
+ 
++struct AjmBatchState;
++
++struct AjmChain {
++	uint32_t                       instance = 0;
++	AjmInstancePtr                 state;
++	uint64_t                       ticket = 0;
++	std::vector<AjmJob>            jobs;
++	std::shared_ptr<AjmBatchState> batch; // while it is queued or runs
++};
++
+ struct AjmBatchState {
+ 	std::atomic_uint32_t    pending {0};
++	// The chains that ran. A title waits for its batch on the thread that built it, so their memory is freed where it was
++	// allocated: the workers freeing it, all at once, queued on the allocator's locks while they held the title's CPUs.
++	std::vector<AjmChain>   ran;
+ 	std::mutex              mutex;
+ 	std::condition_variable done_cv;
+ 
+-	void Finish() {
++	void Finish(AjmChain&& chain) {
++		{
++			std::scoped_lock lock(mutex);
++			ran.push_back(std::move(chain));
++		}
+ 		if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+ 			std::scoped_lock lock(mutex);
+ 			done_cv.notify_all();
+@@ -709,14 +726,6 @@ struct AjmBatchState {
+ 	}
+ };
+ 
+-struct AjmChain {
+-	uint32_t                       instance = 0;
+-	AjmInstancePtr                 state;
+-	uint64_t                       ticket = 0;
+-	std::vector<AjmJob>            jobs;
+-	std::shared_ptr<AjmBatchState> batch;
+-};
+-
+ static std::mutex                                                g_ajm_pending_mutex;
+ static std::unordered_map<const void*, std::vector<AjmJob>>      g_ajm_pending;
+ static std::mutex                                                g_ajm_batches_mutex;
+@@ -750,7 +759,9 @@ static void AjmRunChain(AjmChain& chain) {
+ 		state.serving++;
+ 	}
+ 	state.order_cv.notify_all();
+-	chain.batch->Finish();
++	chain.state.reset(); // a batch nobody waits for does not keep its instances
++	const auto batch = std::move(chain.batch);
++	batch->Finish(std::move(chain));
+ }
+ 
+ static void AjmWorkerMain() {
+@@ -1038,6 +1049,7 @@ int KYTY_SYSV_ABI AjmBatchStart(uint32_t context, const AjmBatchInfo* info, int
+ 		return OK;
+ 	}
+ 
++	batch_state->ran.reserve(chains.size());
+ 	batch_state->pending.store(static_cast<uint32_t>(chains.size()), std::memory_order_relaxed);
+ 	{
+ 		std::scoped_lock lock(g_ajm_batches_mutex);
+-- 
+2.55.0
+

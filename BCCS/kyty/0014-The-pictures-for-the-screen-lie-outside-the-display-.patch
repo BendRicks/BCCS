@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 02:09:46 +0100
+Subject: [PATCH 14/14] The pictures for the screen lie outside the display's 512 MB
+
+gamescope draws them into one of its own and shows that. Four of ours at 4K filled the place, and now and then the kernel
+found no room to pin gamescope's next picture, at which gamescope ends. The clock's trial is held against the time after it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../presentation/screen/bcps_screen.c         | 27 ++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/graphics/presentation/screen/bcps_screen.c b/src/graphics/presentation/screen/bcps_screen.c
+index 010ce13c..045fa1e8 100644
+--- a/src/graphics/presentation/screen/bcps_screen.c
++++ b/src/graphics/presentation/screen/bcps_screen.c
+@@ -422,10 +422,10 @@ void bcps_screen_helix_rows(uint32_t now) {
+ #define CLOCK_LO 0.55
+ #define CLOCK_HI 0.60
+ static struct {
+-	bool     said, on, up, trial;
++	bool     said, on, up, trial, back; // BACK: a trial has just failed, and its own aim is held against it
+ 	double   lo, hi;                   // the governor's own
+ 	double   from, since, hold;        // of this look; of this state; no trial before
+-	double   late, before;             // share of late pictures, running; when the trial began
++	double   late, before, tried;      // share of late pictures, running; when the trial began; in it
+ 	double   wait, stay;               // s to the next trial, s it stays up
+ 	uint32_t skip, n, bad;             // of the trial
+ 	pid_t    child;
+@@ -464,6 +464,7 @@ static void ClockLook(double now) {
+ 			fprintf(stderr, "[clock] a higher one does not help: %.1f %% late, %.1f %% before; again in %.0f s\n", after * 100, g_clock.before * 100, g_clock.wait);
+ 			ClockAsk(false, now);
+ 			g_clock.hold = now + g_clock.wait * 1000, g_clock.wait = g_clock.wait < 120 ? g_clock.wait * 2 : g_clock.wait, g_clock.late = 0;
++			g_clock.back = true, g_clock.tried = after, g_clock.skip = 1, g_clock.n = g_clock.bad = 0;
+ 		} else g_clock.wait = 30;
+ 		return;
+ 	}
+@@ -473,6 +474,21 @@ static void ClockLook(double now) {
+ 		return;
+ 	}
+ 	if (!playing) return;
++	// The player had turned to more than there was before the trial, and it was judged by that: 4.4 % late before, 17.8 % in it, and 46 % a
++	// minute later with the lower clock (Horizon, 4100 draws; 24.3 ms a frame against 23.0). So the time behind it is looked at as well.
++	if (g_clock.back) {
++		if (g_clock.skip) { g_clock.skip--; return; }
++		g_clock.n += n, g_clock.bad += bad;
++		if (now - g_clock.since < 14000) return;
++		const double low = g_clock.n ? (double)g_clock.bad / g_clock.n : 0;
++		g_clock.back = false;
++		if (low > 0.01 && g_clock.tried < low * 0.9) {
++			fprintf(stderr, "[clock] it did help: %.1f %% late with it, %.1f %% without\n", g_clock.tried * 100, low * 100);
++			g_clock.wait = 30, g_clock.stay = 60, g_clock.hold = 0;
++			ClockAsk(true, now);
++			return;
++		}
++	}
+ 	g_clock.late = g_clock.late * 0.75 + (double)bad / n * 0.25;
+ 	if (g_clock.late < 0.01 || now < g_clock.hold || HxClock() > 0.97) return;
+ 	g_clock.stay = g_clock.since && now - g_clock.since < 40000 ? (g_clock.stay < 600 ? g_clock.stay * 2 : g_clock.stay) : 30;
+@@ -602,10 +618,15 @@ static int Screens(uint32_t w, uint32_t h) {
+ 	s.pitch = mod ? (w + 127) & ~127u : (w + 63) & ~63u;
+ 	const uint64_t size = (uint64_t)s.pitch * (mod ? (h + 127) & ~127u : h) * 4;
+ 	s.screens = *s.hx.frames ? SCREENS : 4;
++	// Not in the 512 MB of the display. gamescope draws our picture into one of its own, and only that is shown. Four of ours at 4K filled the
++	// place to 472 MB, the kernel moved gamescope's idle ones out, and now and then found no 33 MB in one piece to take one back: "Failed to
++	// pin framebuffer with error -12", at which gamescope ends, with Steam and the game. Twice in some 300 starts. BCPS_SCREEN_VRAM=1: there.
++	const char* const where = getenv("BCPS_SCREEN_VRAM");
++	const bool        vram = where && *where == '1';
+ 	for (uint32_t i = 0; i < s.screens; i++) {
+ 		Screen* o = &s.screen[i];
+ 		const uint64_t va = VA_SCREEN + (uint64_t)i * 0x10000000ull;
+-		if (GpuMake(&o->bo, size, va, GPU_VRAM, false) && GpuMake(&o->bo, size, va, GPU_GTT_WC, false)) return DropScreens(), -1;
++		if ((!vram || GpuMake(&o->bo, size, va, GPU_VRAM, false)) && GpuMake(&o->bo, size, va, GPU_GTT_WC, false)) return DropScreens(), -1;
+ 		struct drm_prime_handle p = {.handle = o->bo.handle, .flags = DRM_CLOEXEC | DRM_RDWR, .fd = -1};
+ 		const int r = GpuIo(DRM_IOCTL_PRIME_HANDLE_TO_FD, &p);
+ 		if (r) return DropScreens(), Say("no dma-buf: %s", strerror(-r));
+-- 
+2.55.0
+

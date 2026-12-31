@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:04:35 +0100
+Subject: [PATCH 03/11] Native GPU: waits that never saw their label, and a
+ menu that stopped the title
+
+A compute queue polling a label reads it through GL2, where the line stays as it was when the wait began: a value stored past
+the caches (a CPU store, or a MEM_SEMAPHORE signal as ATOMIC_MEM) is only seen once something drops GL2. A MEM_SEMAPHORE signal
+that writes 1 is a RELEASE_MEM now, and the after-the-fact check covers every wait the GPU was given, looks at each ring's oldest
+one, and drops GL2 once per wait instead of at every wake.
+
+Gfx waits with no known writer ahead stay on the CPU with amdgpu.vm_update_mode=0 too: the presenter draws on the same ring, and
+a flip drawn at its vblank (game menu, dialog, toast) could sit behind a wait for that very flip.
+
+The Last of Us Part II stopped within a minute without the first, and whenever the menu was opened without the second.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/native_gpu/nativePm4.cpp    |  63 +++++++++++--
+ src/graphics/native_gpu/nativeShadow.cpp | 113 ++++++++++++++++-------
+ tests/NativeGpuPm4ForwarderTests.cpp     |  40 ++++++--
+ 3 files changed, 166 insertions(+), 50 deletions(-)
+
+diff --git a/src/graphics/native_gpu/nativePm4.cpp b/src/graphics/native_gpu/nativePm4.cpp
+index 12da6c53..a29deb55 100644
+--- a/src/graphics/native_gpu/nativePm4.cpp
++++ b/src/graphics/native_gpu/nativePm4.cpp
+@@ -807,6 +807,16 @@ uint32_t MemSemaphorePolicy() {
+ 	return policy;
+ }
+ 
++// A MEM_SEMAPHORE signal that writes 1 (SIGNAL_TYPE 1) as a RELEASE_MEM. KYTY_NATIVE_GPU_MEM_SEMAPHORE_RELEASE=0: a barrier
++// and an ATOMIC_MEM swap, as one that adds 1.
++bool MemSemaphoreRelease() {
++	static const bool on = [] {
++		const char* v = std::getenv("KYTY_NATIVE_GPU_MEM_SEMAPHORE_RELEASE");
++		return v == nullptr || v[0] != '0';
++	}();
++	return on;
++}
++
+ // ATOMIC_MEM in the forms libSceAgc writes: the flag swap around a context push or pop and SetWorkloadsActive's
+ // 64-bit swap (TC_OP 0x67), SetWorkloadComplete's 64-bit AND (0x75).
+ bool AgcAtomicOp(uint32_t control) {
+@@ -4910,6 +4920,7 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 				r.sync.policy_lost[static_cast<size_t>(wide ? AuditSync::Wait64 : AuditSync::Wait)]++;
+ 			}
+ 			const bool emitted = plan == LabelOracle::Plan::Native && (as_written || EmitNativeWait(wait_pk, w, m_compute_ring));
++			bool passed_point = false;
+ 			// SetCpShadowWaitOff: the clock copies and the guard inside the wrap, nothing that SETs or LOADs.
+ 			const bool wrap = emitted && wait_wrap;
+ 			if (wrap) {
+@@ -4928,6 +4939,7 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 				}
+ 				segs.back().gpu_waits.push_back(w);
+ 				guard_after_wait(!pfp);
++				passed_point = !own_label;
+ 			}
+ 			if (timed) {
+ 				EmitClockCopy(body, wait_pair + 8, m_compute_ring);
+@@ -4965,6 +4977,16 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 				}
+ 				m_time_waits++;
+ 			}
++			if (passed_point) {
++				// Something outside this buffer meets it, the CPU or another ring: the quiet point after it that a direct
++				// span's wait has too (the after-the-fact check). A CPU store does not reach a GL2 line the CP polls.
++				TrackerPoint passed;
++				passed.kind = TrackerPoint::Kind::Passed;
++				passed.addr = addr;
++				tracker_point(std::move(passed));
++				flush_points();
++				segs.back().gpu_waits.back().point = static_cast<int32_t>(segs.back().points.size() - 1u);
++			}
+ 			if (plan == LabelOracle::Plan::Native && !emitted) {
+ 				plan = LabelOracle::Plan::Split;
+ 			}
+@@ -6357,8 +6379,9 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 				// end-of-pipe event with DATA_SEL 6, a wait the semaphore block's poll), and on the BC-250 that request took
+ 				// the whole board down at once (probe memsem, 2.11): the packet must never reach the CP. So it is built from
+ 				// what the board has run, through the forwarder's own paths (plans, wraps, guards, tracker points, label
+-				// bookkeeping): a signal is our barrier (end of pipe and a wait for it, the guarantee the guest gets from
+-				// waiting for its own end-of-pipe label) and then an ATOMIC_MEM add or swap; a wait is a WAIT_REG_MEM_64 for
++				// bookkeeping): a signal that writes 1 is an end-of-pipe RELEASE_MEM; one that adds is our barrier (end of pipe
++				// and a wait for it, the guarantee the guest gets from waiting for its own end-of-pipe label) and then an
++				// ATOMIC_MEM add; a wait is a WAIT_REG_MEM_64 for
+ 				// != 0, planned like the title's own waits (on the GPU behind a known writer, a barrier when memory already
+ 				// meets it, else held on the CPU), and then an ATOMIC_MEM subtract. Both atomics are no-return, 64-bit,
+ 				// COMMAND 2 (wait for the write confirm), on the micro engine: the PFP would run the signal's ahead of the
+@@ -6400,20 +6423,37 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 				};
+ 				bool gpu = false;
+ 				if (sem_sel == 6u) {
+-					emit_barrier(false);
+ 					const bool write = (bptr[2] & (1u << 20u)) != 0;
+-					if (const auto why = atomic_mem(atomic(write ? 0x67u : 0x6fu), true, gpu)) { // SWAP_64 or ADD_64
+-						return fail(op, dw, *why);
+-					}
+-					if (!gpu) {
+-						flush_points(); // the tracker's add as soon as the GPU is here, not at the segment's end
++					if (write && MemSemaphoreRelease() && label_gpu(addr, 8)) {
++						// Writing 1 once everything before it has retired is a RELEASE_MEM as the title writes its labels: bottom
++						// of pipe, 64-bit data, BYPASS, no cache action (the hardware's signal has none either). It needs no
++						// barrier, so the work around it stays pipelined, and a waiter that has polled the counter already sees
++						// it. The ATOMIC_MEM reached memory behind the line such a poll had left in GL2: the waiter read 0 from
++						// there until another job happened to drop GL2 (The Last of Us Part II: 25 of these waits a frame on one
++						// queue; the title stopped whenever nothing else was submitted).
++						body.insert(body.end(), {Pkt3(IT_RELEASE_MEM, 7, m_compute_ring), 0x28u | (5u << 8u) | policy, 2u << 29u,
++						                         static_cast<uint32_t>(addr), static_cast<uint32_t>(addr >> 32u), 1u, 0u, 0u});
++						note_gpu_written(addr, addr + 8u);
++						gpu = true;
++						NoteOnce(42, "MEM_SEMAPHORE signal that writes 1 (RELEASE_MEM)");
++					} else {
++						emit_barrier(false);
++						if (const auto why = atomic_mem(atomic(write ? 0x67u : 0x6fu), true, gpu)) { // SWAP_64 or ADD_64
++							return fail(op, dw, *why);
++						}
++						if (gpu) {
++							// GL2 written back and dropped behind it: see above.
++							body.insert(body.end(), kDropGl2.begin(), kDropGl2.end());
++						} else {
++							flush_points(); // the tracker's add as soon as the GPU is here, not at the segment's end
++						}
++						NoteOnce(34, "MEM_SEMAPHORE signal (barrier, ATOMIC_MEM)");
+ 					}
+ 					// What a later wait reads: 1 after the swap, at least 1 after the add (SignalMeets).
+ 					LabelWrite counter {addr, 1u, write, gpu, true};
+ 					counter.nonzero = true;
+ 					note_write(counter);
+ 					seg_effects = true;
+-					NoteOnce(34, "MEM_SEMAPHORE signal (barrier, ATOMIC_MEM)");
+ 					break;
+ 				}
+ 				// The limit above can only bite when two waiters share a counter: say so when both rings wait on one.
+@@ -6450,7 +6490,10 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 				if (const auto why = atomic_mem(atomic(0x70u), true, gpu)) { // SUB_64
+ 					return fail(op, dw, *why);
+ 				}
+-				if (!gpu) {
++				if (gpu) {
++					// The line the wait above polled still says 1 in GL2: dropped, or the next wait passes on it.
++					body.insert(body.end(), kDropGl2.begin(), kDropGl2.end());
++				} else {
+ 					flush_points(); // the tracker's subtract right behind the wait, not after the rest of the segment
+ 				}
+ 				note_write({addr, 0, false, gpu, true});
+diff --git a/src/graphics/native_gpu/nativeShadow.cpp b/src/graphics/native_gpu/nativeShadow.cpp
+index 74df472f..ad20ae8d 100644
+--- a/src/graphics/native_gpu/nativeShadow.cpp
++++ b/src/graphics/native_gpu/nativeShadow.cpp
+@@ -3870,27 +3870,20 @@ public:
+ 	// "AGR" ring: the BC-250's patched amdgpu with bc250_gfx_queues=2), any other n the compute ring or
+ 	// KFD queue n - 1 (KFD indexes stay below 31).
+ 	static constexpr uint32_t kGfx1Slot = 32;
+-	// A guest graphics queue's waits go to the GPU (while each has a gfx ring of its own) when amdgpu
+-	// updates compute VMs' page tables with SDMA (amdgpu.vm_update_mode=0). With its default on this
+-	// board, the CPU writes them and first waits for every fence of the VM: a guest GEM_VA then sat in
+-	// the kernel behind a gfx job waiting on the GPU for an ACB, holding GemBacking's lock that ACB's
+-	// submission needed (a title with many compute queues stopped at once). KYTY_NATIVE_GPU_GFX_GPU_WAITS=1/0
+-	// decides instead.
++	// Whether a guest graphics queue's waits go to the GPU even with no known writer ahead (while each has a gfx ring of its
++	// own). Off: Kyty's presenter draws on that ring too, behind what the title has queued. A flip is mostly drawn ahead, with
++	// its own frame, but not with the game menu, a dialog or a toast over it, nor when the panel changes: a title whose next
++	// frame waits on the GPU until that flip was shown then stops for good (The Last of Us Part II, at once when the menu
++	// opens). Held on the CPU they are no slower: 50-51 fps there, 48 with them on the GPU. KYTY_NATIVE_GPU_GFX_GPU_WAITS=1
++	// gives them to the GPU. That also needs amdgpu.vm_update_mode=0 (page tables of compute VMs updated with SDMA): with the
++	// default on this board the CPU writes them and first waits for every fence of the VM: a guest GEM_VA then sat in the
++	// kernel behind a gfx job waiting on the GPU for an ACB, holding GemBacking's lock that ACB's submission needed (a title
++	// with many compute queues stopped at once).
+ 	bool GfxQueueWaitsOnGpu() const {
+-		static const bool on = [] {
+-			if (const char* v = std::getenv("KYTY_NATIVE_GPU_GFX_GPU_WAITS"); v != nullptr && v[0] != '\0') {
+-				return v[0] == '1';
+-			}
+-			FILE* f    = std::fopen("/sys/module/amdgpu/parameters/vm_update_mode", "re");
+-			int   mode = -1;
+-			if (f != nullptr) {
+-				mode = std::fscanf(f, "%d", &mode) == 1 ? mode : -1;
+-				std::fclose(f);
+-			}
+-			return mode == 0;
+-		}();
++		static const bool on = EnvIs("KYTY_NATIVE_GPU_GFX_GPU_WAITS", "1");
+ 		return on && m_acb_rings;
+ 	}
++
+ 	static bool GfxSlot(uint32_t slot) { return slot == 0 || slot == kGfx1Slot; }
+ 	bool SecondGfxRing() const {
+ #if KYTY_GEM_BACKING_SUPPORTED
+@@ -4656,38 +4649,72 @@ public:
+ 			m_after_waits.push_back(AfterWait {slot, w, 0});
+ 		}
+ 	}
+-	// The after-the-fact check, on each wake of the tracker: a wait whose quiet point the GPU has not passed while its word
+-	// already meets it is read again at the next wake; met at two wakes in a row, the GPU may poll a GL2 line that missed
+-	// the write, and a job of Kyty's on an amdgpu compute ring writes GL2 back and drops it (InvalidateGl2's global form;
+-	// the ranged one is not probed). Counted in the flip stats.
+-	void AfterWaitCheck() {
++	// The after-the-fact check, on each wake of the tracker: a ring's oldest wait whose quiet point the GPU has not passed
++	// while its word already meets it is read again a moment later; still so, the GPU may poll a GL2 line that missed the
++	// write (a CPU's store, or another queue's past the caches), and a job of Kyty's on an amdgpu compute ring writes GL2
++	// back and drops it (InvalidateGl2's global form; the ranged one is not probed). One flush is enough for a wait whose
++	// word was met by then: what the CP reads after it is newer. So each flush counts for every wait met at that time, and
++	// a wait gets another only after kAfterAgain (the GPU may simply not be there yet). `now_met`: the title's thread has
++	// just stored what a queue waits for (ShadowRewindSet): no second look. True when a wait wants its second look soon.
++	// Counted in the flip stats.
++	bool AfterWaitCheck(bool now_met = false) {
+ #if KYTY_GEM_BACKING_SUPPORTED
++		constexpr double kAfterAgain = 0.05;
+ 		if (m_stopping.load(std::memory_order_acquire) || m_gem == nullptr || m_submitter == nullptr) {
+-			return;
++			return false;
+ 		}
+ 		bool flush = false;
++		bool soon  = false;
+ 		{
+ 			std::lock_guard<std::mutex> lock(m_after_mutex);
+ 			if (m_after_waits.empty()) {
+-				return;
++				return false;
+ 			}
+ 			std::erase_if(m_after_waits, [this](const AfterWait& a) { return Reached(a.w.passed, a.slot); });
++			const double now  = NowSecShadow();
++			const auto   met  = [this](const AfterWait& a) {
++                uint64_t cur = 0;
++                return m_gem->ReadGuest(a.w.addr, &cur, a.w.wide ? 8 : 4) != 0 && a.w.Met(cur);
++			};
++			uint64_t seen = 0; // the rings whose oldest wait has been looked at
+ 			for (AfterWait& a: m_after_waits) {
+-				uint64_t cur = 0;
+-				if (m_gem->ReadGuest(a.w.addr, &cur, a.w.wide ? 8 : 4) == 0 || !a.w.Met(cur)) {
+-					a.met = 0;
++				const uint64_t bit = 1ull << (a.slot & 63u);
++				if ((seen & bit) != 0) {
++					continue;
++				}
++				seen |= bit;
++				if (!met(a)) {
++					a.met     = 0;
++					a.flushed = 0.0;
++					continue;
++				}
++				if (a.flushed != 0.0 && now - a.flushed < kAfterAgain) {
+ 					continue;
+ 				}
+-				if (++a.met >= 2) {
++				if (++a.met >= 2 || now_met) {
+ 					m_after_checks.fetch_add(1, std::memory_order_relaxed);
+-					a.met = 0;
+ 					flush = true;
++				} else {
++					soon = true;
+ 				}
+ 			}
++			if (flush) {
++				for (AfterWait& a: m_after_waits) {
++					if (met(a)) {
++						a.met     = 0;
++						a.flushed = now;
++					}
++				}
++				soon = false;
++			}
+ 		}
+ 		if (flush && m_submitter->InvalidateGl2()) {
+ 			m_after_flushes.fetch_add(1, std::memory_order_relaxed);
+ 		}
++		return soon;
++#else
++		(void)now_met;
++		return false;
+ #endif
+ 	}
+ 
+@@ -5251,6 +5278,18 @@ public:
+ 			// L0: what fired, and where everything stands.
+ 			std::fprintf(stderr, "native watch: %s: %s; stopping the title's GPU work (deadline in %.0f ms)\n", WatchTriggerName(trig), detail,
+ 			             (deadline - NowSecShadow()) * 1e3);
++			for (const auto& waited: g_rewind_waited_acb) {
++				if (const uint32_t* w = waited.load(std::memory_order_acquire); w != nullptr) {
++					std::fprintf(stderr, "native watch: a compute queue waits for the REWIND at %p (state 0x%08x)\n", static_cast<const void*>(w),
++					             __atomic_load_n(&w[1], __ATOMIC_ACQUIRE));
++				}
++			}
++			if (const uint32_t* w = g_rewind_waited.load(std::memory_order_acquire); w != nullptr) {
++				std::fprintf(stderr, "native watch: the graphics queue waits for the REWIND at %p (state 0x%08x)\n", static_cast<const void*>(w),
++				             __atomic_load_n(&w[1], __ATOMIC_ACQUIRE));
++			}
++			std::fprintf(stderr, "native watch: %llu compute buffers forwarded, %llu stopped at a REWIND\n",
++			             static_cast<unsigned long long>(g_acb_jobs.load()), static_cast<unsigned long long>(g_rewind_acb_stops.load()));
+ 			DumpStreamJournalTry();
+ 			if (!m_hang_dump.empty()) {
+ 				std::unique_lock<std::mutex> lock(m_mutex, std::defer_lock);
+@@ -8228,7 +8267,8 @@ private:
+ 	struct AfterWait {
+ 		uint32_t slot = 0;
+ 		WaitCond w;
+-		uint32_t met = 0; // wakes in a row its word met it
++		uint32_t met     = 0;   // looks in a row its word met it
++		double   flushed = 0.0; // the last GL2 flush its word was met before
+ 	};
+ 	std::mutex             m_after_mutex;
+ 	std::vector<AfterWait> m_after_waits;
+@@ -10052,8 +10092,8 @@ private:
+ 				m_cv.notify_one();
+ 				continue;
+ 			}
+-			Shadow::Instance().AfterWaitCheck();
+-			const double now = NowSecShadow();
++			const bool   look_soon = Shadow::Instance().AfterWaitCheck();
++			const double now       = NowSecShadow();
+ 			stuck_since      = stuck_since == 0.0 ? now : stuck_since;
+ 			if (now - stuck_since > m_timeout) {
+ 				// The GPU has not passed a point for the whole timeout: wait for what was submitted. If
+@@ -10096,6 +10136,11 @@ private:
+ 			// fired since the scan above left the event set, so this returns at once. The cap (10 ms, 2 with
+ 			// the relay queue) is a backstop that also lets a point whose submission has not run yet, or
+ 			// one the relay missed, be looked at again.
++			if (look_soon) {
++				struct timespec nap = {0, 200000};
++				nanosleep(&nap, nullptr);
++				continue;
++			}
+ 			if (Shadow::Instance().IrqEvent() != 0) {
+ 				Shadow::Instance().WaitIrq(Shadow::Instance().IrqBackstopMs());
+ 				continue;
+@@ -10599,6 +10644,8 @@ void ShadowSetTessellationRings(uint64_t tf_ring_base, uint32_t tf_ring_bytes, u
+ }
+ 
+ void ShadowRewindSet(const uint32_t* cmd) {
++	// With the REWIND a title's thread often stores the label a queue waits for before it.
++	(void)Shadow::Instance().AfterWaitCheck(true);
+ 	if (cmd == g_rewind_waited.load(std::memory_order_acquire)) {
+ 		g_rewind_hle_wakes.fetch_add(1, std::memory_order_relaxed);
+ 		LabelPipeline::Instance().WakeForRewind();
+diff --git a/tests/NativeGpuPm4ForwarderTests.cpp b/tests/NativeGpuPm4ForwarderTests.cpp
+index 75b1c3e8..d026aa8f 100644
+--- a/tests/NativeGpuPm4ForwarderTests.cpp
++++ b/tests/NativeGpuPm4ForwarderTests.cpp
+@@ -6680,8 +6680,8 @@ void TestMemSemaphoreForms() {
+ }
+ 
+ // MEM_SEMAPHORE forwarded (SetMemSemaphore Forward, the backend's default): 0x39 never reaches the CP (the stock ME
+-// took the board down on it). A signal is our barrier and then a no-return 64-bit ATOMIC_MEM add (SIGNAL_TYPE 0) or swap
+-// (1) of 1, COMMAND 2 on the micro engine; a wait is a WAIT_REG_MEM_64 for != 0 through the guest-wait path, then an
++// took the board down on it). A signal that adds 1 (SIGNAL_TYPE 0) is our barrier and then a no-return 64-bit ATOMIC_MEM
++// add, COMMAND 2 on the micro engine, one that writes 1 a RELEASE_MEM; a wait is a WAIT_REG_MEM_64 for != 0 through the guest-wait path, then an
+ // ATOMIC_MEM subtract of 1. On MEC or memory the GPU cannot write the atomics are the tracker's.
+ void TestMemSemaphoreForwarded() {
+ 	using MemSemaphore = Pm4Forwarder::MemSemaphore;
+@@ -6757,19 +6757,22 @@ void TestMemSemaphoreForwarded() {
+ 		auto rp = plain.Forward(cb);
+ 		Check(!rp.ok && RefusedFor(rp, RefuseWhy::SemaphoreForm), "MEM_SEMAPHORE without native labels refused");
+ 	}
+-	// Signals on the gfx ring: barrier, then ADD_64 (SIGNAL_TYPE 0) or SWAP_64 (1) of 1, no 0x39.
+-	for (const bool write: {false, true}) {
++	// GL2 written back and dropped (what follows our atomics: a poll before them may have left the counter's line there).
++	auto drops_gl2 = [](const Packet& p) { return p.op == 0x58u && p.body.size() == 7 && (p.body[6] & 0xc000u) == 0xc000u; };
++	// A signal that adds 1 (SIGNAL_TYPE 0) on the gfx ring: barrier, ADD_64, GL2 dropped, no 0x39.
++	{
+ 		TestOracle            o;
+ 		auto                  t = forwarder(o, false);
+ 		std::vector<uint32_t> cb;
+-		signal(cb, write);
++		signal(cb, false);
+ 		auto       r    = t->Forward(cb);
+ 		const auto pkts = Decode(r.ib);
+ 		const auto rel  = find(pkts, 0, fence_release);
+ 		const auto fw   = find(pkts, rel, fence_wait);
+-		const auto at   = find(pkts, 0, [&](const Packet& p) { return is_atomic(p, write ? 0x67u : 0x6fu); });
+-		Check(r.ok && no_semaphore(r) && Count(pkts, IT_ATOMIC_MEM_T) == 1, "a signal is one ATOMIC_MEM, no 0x39");
++		const auto at   = find(pkts, 0, [&](const Packet& p) { return is_atomic(p, 0x6fu); });
++		Check(r.ok && no_semaphore(r) && Count(pkts, IT_ATOMIC_MEM_T) == 1, "a signal that adds is one ATOMIC_MEM, no 0x39");
+ 		Check(rel < fw && fw < at && at < pkts.size(), "the signal's atomic follows our barrier (end of pipe, and the wait for it)");
++		Check(at + 1 < pkts.size() && drops_gl2(pkts[at + 1]), "GL2 is dropped right behind the signal's atomic");
+ 		Check(!pkts[at].compute && (pkts[at].body[0] >> 30u) == 0u, "on the micro engine, the gfx header");
+ 		Check(PassesBothChecks(r.ib, NativeIbKind::Gfx), "a forwarded signal passes both packet checks");
+ 		Check(o.asked == 0, "a signal asks the oracle nothing");
+@@ -6779,6 +6782,29 @@ void TestMemSemaphoreForwarded() {
+ 		}
+ 		Check(written, "the counter's write is recorded as the GPU's, not 0");
+ 	}
++	// One that writes 1 (SIGNAL_TYPE 1), on either ring: a bottom-of-pipe RELEASE_MEM of 64 bits past the caches, with no
++	// barrier and no atomic.
++	for (const bool compute: {false, true}) {
++		TestOracle            o;
++		auto                  t = forwarder(o, compute);
++		std::vector<uint32_t> cb;
++		signal(cb, true);
++		auto       r    = t->Forward(cb);
++		const auto pkts = Decode(r.ib);
++		const auto at   = find(pkts, 0, [&](const Packet& p) {
++            return p.op == 0x49u && p.body == std::vector<uint32_t>({0x28u | (5u << 8u) | kPolicy, 2u << 29u, static_cast<uint32_t>(addr),
++			                                                           static_cast<uint32_t>(addr >> 32u), 1u, 0u, 0u});
++        });
++		Check(r.ok && no_semaphore(r) && Count(pkts, IT_ATOMIC_MEM_T) == 0 && at < pkts.size(), "a signal that writes 1 is one RELEASE_MEM");
++		Check(find(pkts, 0, fence_wait) == pkts.size(), "without a barrier");
++		Check(at < pkts.size() && pkts[at].compute == compute, "with its ring's header");
++		Check(PassesBothChecks(r.ib, compute ? NativeIbKind::Compute : NativeIbKind::Gfx), "and it passes both packet checks");
++		bool written = false;
++		for (const auto& w: r.segments.back().writes) {
++			written = written || (w.addr == addr && w.wide && w.gpu && w.nonzero);
++		}
++		Check(written, "the counter's write is recorded as the GPU's, not 0");
++	}
+ 	// A signal on MEC: our barrier on the compute ring, then the ADD_64 on MEC, BYPASS, plain header (probe atomicops and
+ 	// mecplain on compute ring 1, 2.11), nothing for the tracker.
+ 	{
+-- 
+2.55.0
+

@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:49:40 +0100
+Subject: [PATCH 02/11] kernel: a guest mutex goes to who asks first, handed
+ over only to a waiter of 1 ms
+
+An unlock handed the mutex to the first waiter, so everyone waited until that one woke. The Last of Us Part II, whose
+thirteen job workers take one mutex for every job, slept and woke 200000 times a second and used four of them: the same
+scene goes from 42 to 19 ms a frame. KYTY_MUTEX_FIFO=1 for the old way.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt            |   6 +
+ src/kernel/guestMutex.h   | 255 ++++++++++++++++++++++++++++++++++++++
+ src/kernel/pthread.cpp    |  87 ++++++++++++-
+ src/kernel/waitSlot.h     |   2 +-
+ tests/GuestMutexTests.cpp | 154 +++++++++++++++++++++++
+ 5 files changed, 497 insertions(+), 7 deletions(-)
+ create mode 100644 src/kernel/guestMutex.h
+ create mode 100644 tests/GuestMutexTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cf35c8de..08066175 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -658,6 +658,12 @@ add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
+ target_link_libraries(sync_on_address_tests common)
+ target_include_directories(sync_on_address_tests PRIVATE ${inc_headers})
+ 
++add_executable(guest_mutex_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/GuestMutexTests.cpp"
++)
++target_link_libraries(guest_mutex_tests common)
++target_include_directories(guest_mutex_tests PRIVATE ${inc_headers})
++
+ add_executable(image_page_table_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/ImagePageTableTests.cpp"
+ )
+diff --git a/src/kernel/guestMutex.h b/src/kernel/guestMutex.h
+new file mode 100644
+index 00000000..9137d34c
+--- /dev/null
++++ b/src/kernel/guestMutex.h
+@@ -0,0 +1,255 @@
++#ifndef KERNEL_GUESTMUTEX_H_
++#define KERNEL_GUESTMUTEX_H_
++
++#include "kernel/waitSlot.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <mutex>
++#include <thread>
++
++namespace Libs::LibKernel {
++
++// The lock of a guest mutex, as the PS5's kernel gives it out: an unlock leaves it free, and who asks first has it, a
++// thread that runs before one that has yet to wake. Handing it to the first in the queue instead makes every thread that
++// wants it stand still until that one woke: a title whose thirteen job workers take one mutex for every job of some ten
++// microseconds then sleeps and wakes 200000 times a second and works on four of its threads.
++//
++// A waiter that has gone without for FAIR_MICROS gets it handed over, so that none waits for good.
++//
++// Owner: what names a thread (its Pthread). The recursion count and the mutex's type are the caller's.
++template <typename Owner>
++class GuestMutexLock {
++public:
++	static constexpr int64_t FAIR_MICROS = 1000;
++
++	GuestMutexLock()                                 = default;
++	GuestMutexLock(const GuestMutexLock&)            = delete;
++	GuestMutexLock& operator=(const GuestMutexLock&) = delete;
++
++	[[nodiscard]] Owner GetOwner() const { return m_owner.load(std::memory_order_relaxed); }
++
++	[[nodiscard]] bool TryLock(Owner self) {
++		if (!Take(0)) {
++			return false;
++		}
++		m_owner.store(self, std::memory_order_relaxed);
++		return true;
++	}
++
++	// Not held by `self`. False when `micros` passed first; nullptr: without limit.
++	[[nodiscard]] bool Lock(Owner self, const uint32_t* micros) {
++		if (Spin(0)) {
++			m_owner.store(self, std::memory_order_relaxed);
++			return true;
++		}
++		const auto start = std::chrono::steady_clock::now();
++		if (micros != nullptr && *micros == 0) {
++			return false;
++		}
++		uint32_t woken = 0; // WOKEN while this thread is the one an unlock woke to ask again
++		for (;;) {
++			Waiter waiter;
++			waiter.owner = self;
++			waiter.since = start;
++			{
++				std::lock_guard lock(m_mutex);
++				if (!TakeOrQueue(&waiter, woken)) {
++					m_owner.store(self, std::memory_order_relaxed);
++					return true;
++				}
++			}
++			if (!WaitForRelease(&waiter.slot, micros == nullptr, micros == nullptr ? 0 : *micros, start)) {
++				bool queued = false;
++				{
++					std::lock_guard lock(m_mutex);
++					queued = Remove(&waiter);
++				}
++				if (queued) {
++					return false;
++				}
++				// An unlock took it off the queue already and is about to release it.
++				while (!waiter.slot.Released()) {
++					std::this_thread::yield();
++				}
++			}
++			if (waiter.handed) {
++				return true; // the owner is set
++			}
++			woken = WOKEN;
++			if (Spin(WOKEN)) {
++				m_owner.store(self, std::memory_order_relaxed);
++				return true;
++			}
++			if (micros != nullptr && WaitElapsedMicros(start) >= *micros) {
++				PassOn();
++				return false;
++			}
++		}
++	}
++
++	// Held by the caller. Whoever has it next may delete the mutex once it let go of it: after the state says that it is
++	// free, nothing here is touched, but for the queue's lock while a waiter still needs the mutex.
++	void Unlock() {
++		m_owner.store(Owner {}, std::memory_order_relaxed);
++		Waiter* next = nullptr;
++		do {
++			uint32_t state = m_state.load(std::memory_order_relaxed);
++			// Without a waiter, or with one already on its way to ask again, there is no one to wake.
++			while ((state & (QUEUED | WOKEN)) != QUEUED) {
++				if (m_state.compare_exchange_weak(state, state & ~LOCKED, std::memory_order_release, std::memory_order_relaxed)) {
++					return;
++				}
++			}
++			std::lock_guard lock(m_mutex);
++			next = Pop(); // nullptr: its wait ended meanwhile
++			if (next != nullptr) {
++				const uint32_t queued = m_first != nullptr ? QUEUED : 0;
++				if (std::chrono::steady_clock::now() - next->since >= std::chrono::microseconds(FAIR_MICROS)) {
++					next->handed = true;
++					m_owner.store(next->owner, std::memory_order_relaxed);
++					m_state.store(LOCKED | queued, std::memory_order_release);
++				} else {
++					m_state.store(WOKEN | queued, std::memory_order_release);
++				}
++			}
++		} while (next == nullptr);
++		if (const void* word = next->slot.Release(); word != nullptr) {
++			WaitSlot::Wake(word);
++		}
++	}
++
++	// KYTY_MUTEX_SPIN: how many times a thread looks at a held mutex before it queues.
++	static uint32_t Spins() {
++		static const uint32_t spins = [] {
++			const char* v = std::getenv("KYTY_MUTEX_SPIN");
++			return v == nullptr ? 100u : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
++		}();
++		return spins;
++	}
++
++private:
++	static constexpr uint32_t LOCKED = 1;
++	static constexpr uint32_t QUEUED = 2; // the queue has a waiter; set and cleared under m_mutex
++	static constexpr uint32_t WOKEN  = 4; // a waiter was woken and has not asked again yet: unlocks wake no other
++
++	struct Waiter {
++		Owner                                 owner {};
++		std::chrono::steady_clock::time_point since;
++		bool                                  handed   = false;
++		Waiter*                               previous = nullptr;
++		Waiter*                               next     = nullptr;
++		WaitSlot                              slot;
++	};
++
++	// Takes it if it is free, and clears `clear` with that.
++	bool Take(uint32_t clear) {
++		uint32_t state = m_state.load(std::memory_order_relaxed);
++		while ((state & LOCKED) == 0) {
++			if (m_state.compare_exchange_weak(state, (state | LOCKED) & ~clear, std::memory_order_acquire, std::memory_order_relaxed)) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++	bool Spin(uint32_t clear) {
++		for (uint32_t i = Spins();; i--) {
++			if (Take(clear)) {
++				return true;
++			}
++			if (i == 0) {
++				return false;
++			}
++			WaitSlot::Pause();
++		}
++	}
++
++	// Under m_mutex: false when it was free after all and is now taken; else the waiter is queued, at the front when it was
++	// there before (`woken`), and the unlock sees it.
++	bool TakeOrQueue(Waiter* waiter, uint32_t woken) {
++		uint32_t state = m_state.load(std::memory_order_relaxed);
++		for (;;) {
++			const bool     free = (state & LOCKED) == 0;
++			const uint32_t want = (state | (free ? LOCKED : QUEUED)) & ~woken;
++			if (m_state.compare_exchange_weak(state, want, std::memory_order_acquire, std::memory_order_relaxed)) {
++				if (free) {
++					return false;
++				}
++				break;
++			}
++		}
++		if (woken != 0) {
++			waiter->next = m_first;
++			(m_first != nullptr ? m_first->previous : m_last) = waiter;
++			m_first                                            = waiter;
++		} else {
++			waiter->previous = m_last;
++			(m_last != nullptr ? m_last->next : m_first) = waiter;
++			m_last                                       = waiter;
++		}
++		return true;
++	}
++
++	// Under m_mutex.
++	void Unlink(Waiter* waiter) {
++		(waiter->previous != nullptr ? waiter->previous->next : m_first) = waiter->next;
++		(waiter->next != nullptr ? waiter->next->previous : m_last)      = waiter->previous;
++		waiter->previous = waiter->next = nullptr;
++	}
++	Waiter* Pop() {
++		Waiter* first = m_first;
++		if (first != nullptr) {
++			Unlink(first);
++		}
++		return first;
++	}
++	bool Remove(Waiter* waiter) {
++		if (waiter->previous == nullptr && m_first != waiter) {
++			return false;
++		}
++		Unlink(waiter);
++		if (m_first == nullptr) {
++			m_state.fetch_and(~QUEUED, std::memory_order_relaxed);
++		}
++		return true;
++	}
++
++	// The woken waiter gives up: the next one is woken in its place if the mutex is free, else the next unlock does it.
++	void PassOn() {
++		Waiter* next = nullptr;
++		{
++			std::lock_guard lock(m_mutex);
++			uint32_t        state = m_state.load(std::memory_order_relaxed);
++			for (;;) {
++				const bool     wake = (state & LOCKED) == 0 && m_first != nullptr;
++				const bool     last = wake && m_first->next == nullptr;
++				const uint32_t want = wake ? (last ? state & ~QUEUED : state) : state & ~WOKEN;
++				if (m_state.compare_exchange_weak(state, want, std::memory_order_acq_rel, std::memory_order_relaxed)) {
++					if (wake) {
++						next = Pop();
++					}
++					break;
++				}
++			}
++		}
++		if (next != nullptr) {
++			if (const void* word = next->slot.Release(); word != nullptr) {
++				WaitSlot::Wake(word);
++			}
++		}
++	}
++
++	std::atomic<uint32_t> m_state {0};
++	std::atomic<Owner>    m_owner {};
++	std::mutex            m_mutex; // the queue
++	Waiter*               m_first = nullptr;
++	Waiter*               m_last  = nullptr;
++};
++
++} // namespace Libs::LibKernel
++
++#endif /* KERNEL_GUESTMUTEX_H_ */
+diff --git a/src/kernel/pthread.cpp b/src/kernel/pthread.cpp
+index 46696e04..4b43fbae 100644
+--- a/src/kernel/pthread.cpp
++++ b/src/kernel/pthread.cpp
+@@ -1,4 +1,5 @@
+ #include "kernel/pthread.h"
++#include "kernel/guestMutex.h"
+ #include "kernel/longWait.h"
+ 
+ #include "common/assert.h"
+@@ -361,6 +362,11 @@ struct PthreadMutexPrivate {
+ 	int                     pprotocol = PTHREAD_PRIO_NONE;
+ 	Waiter*                 first_waiter = nullptr;
+ 	Waiter*                 last_waiter  = nullptr;
++	// Unless `fifo`, `lock` holds it, and owner, the waiters and `m` above are not used.
++	GuestMutexLock<Pthread> lock;
++	bool                    fifo = false;
++
++	[[nodiscard]] Pthread Owner() const { return fifo ? owner : lock.GetOwner(); }
+ };
+ 
+ struct PthreadMutexattrPrivate {
+@@ -1733,12 +1739,47 @@ static void NativeMutexRemoveWaiter(PthreadMutexPrivate* mutex,
+ 	}
+ }
+ 
++// KYTY_MUTEX_FIFO=1: an unlock hands the mutex to the first waiter, as it always does for one with priority inheritance
++// under real-time priorities, where the boost follows the owner.
++static bool MutexFifo(int pprotocol) {
++	static const bool on = [] {
++		const char* v = std::getenv("KYTY_MUTEX_FIFO");
++		return v != nullptr && v[0] == '1';
++	}();
++	return on || (pprotocol == PTHREAD_PRIO_INHERIT && GuestRtOn());
++}
++
+ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_us) {
+ 	EXIT_IF(mutex == nullptr);
+ 
+ 	auto* self = g_pthread_self;
+ 	EXIT_NOT_IMPLEMENTED(self == nullptr);
+ 
++	if (!mutex->fifo) {
++		if (mutex->lock.GetOwner() == self) {
++			if (mutex->type != 2) {
++				return EDEADLK;
++			}
++			if (mutex->count == UINT32_MAX) {
++				return EAGAIN;
++			}
++			mutex->count++;
++			return OK;
++		}
++		if (!mutex->lock.TryLock(self)) {
++			// Guest mutex waits are not cancellation points.
++			int previous_cancel_state = 0;
++			pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
++			const bool locked = mutex->lock.Lock(self, timeout_us);
++			pthread_setcancelstate(previous_cancel_state, nullptr);
++			if (!locked) {
++				return ETIMEDOUT;
++			}
++		}
++		mutex->count = 1;
++		return OK;
++	}
++
+ 	std::unique_lock lock(mutex->m);
+ 
+ 	if (mutex->owner == self) {
+@@ -1807,6 +1848,24 @@ static int NativeMutexTrylock(PthreadMutexPrivate* mutex) {
+ 	auto* self = g_pthread_self;
+ 	EXIT_NOT_IMPLEMENTED(self == nullptr);
+ 
++	if (!mutex->fifo) {
++		if (mutex->lock.GetOwner() == self) {
++			if (mutex->type != 2) {
++				return EBUSY;
++			}
++			if (mutex->count == UINT32_MAX) {
++				return EAGAIN;
++			}
++			mutex->count++;
++			return OK;
++		}
++		if (!mutex->lock.TryLock(self)) {
++			return EBUSY;
++		}
++		mutex->count = 1;
++		return OK;
++	}
++
+ 	std::unique_lock lock(mutex->m);
+ 
+ 	if (mutex->owner == self) {
+@@ -1835,6 +1894,22 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
+ 	auto* self = g_pthread_self;
+ 	EXIT_NOT_IMPLEMENTED(self == nullptr);
+ 
++	if (!mutex->fifo) {
++		if (mutex->lock.GetOwner() != self) {
++			return EPERM;
++		}
++		if (recurse != nullptr) {
++			*recurse     = mutex->count;
++			mutex->count = 1;
++		}
++		if (mutex->type == 2 && mutex->count > 1) {
++			mutex->count--;
++			return OK;
++		}
++		mutex->lock.Unlock(); // may be deleted from here on
++		return OK;
++	}
++
+ 	std::unique_lock lock(mutex->m);
+ 
+ 	if (mutex->owner != self) {
+@@ -1873,8 +1948,7 @@ static int NativeMutexLockRecurse(PthreadMutexPrivate* mutex, uint32_t recurse)
+ 	EXIT_IF(mutex == nullptr);
+ 
+ 	int result = NativeMutexLock(mutex, nullptr);
+-	if (result == OK) {
+-		std::lock_guard lock(mutex->m);
++	if (result == OK) { // the count is its owner's
+ 		mutex->count = std::max<uint32_t>(recurse, 1);
+ 	}
+ 	return result;
+@@ -2179,6 +2253,7 @@ static int PthreadMutexInitNamed(PthreadMutex* mutex, const PthreadMutexattr* at
+ 	new_mutex->name      = (name != nullptr ? name : "");
+ 	new_mutex->type      = (*attr)->type;
+ 	new_mutex->pprotocol = (*attr)->pprotocol;
++	new_mutex->fifo      = MutexFifo(new_mutex->pprotocol);
+ 
+ 	int result = 0;
+ 
+@@ -2213,7 +2288,7 @@ int KYTY_SYSV_ABI PthreadMutexDestroy(PthreadMutex* mutex) {
+ 		return KERNEL_ERROR_EINVAL;
+ 	}
+ 
+-	int result = ((*mutex)->owner == nullptr ? 0 : EBUSY);
++	int result = ((*mutex)->Owner() == nullptr ? 0 : EBUSY);
+ 
+ 	if (result != 0) {
+ 		LOGF("\tmutex destroy: %s, %d\n", (*mutex)->name.c_str(), result);
+@@ -3370,7 +3445,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
+ 	auto* cond_value  = *cond;
+ 	auto* mutex_value = *mutex;
+ 
+-	if (mutex_value->owner != g_pthread_self) {
++	if (mutex_value->Owner() != g_pthread_self) {
+ 		return KERNEL_ERROR_EPERM;
+ 	}
+ 
+@@ -3460,7 +3535,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
+ 		return KERNEL_ERROR_EINVAL;
+ 	}
+ 
+-	if (mutex_value->owner != g_pthread_self) {
++	if (mutex_value->Owner() != g_pthread_self) {
+ 		return KERNEL_ERROR_EPERM;
+ 	}
+ 
+@@ -3537,7 +3612,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
+ 	auto* cond_value  = *cond;
+ 	auto* mutex_value = *mutex;
+ 
+-	if (mutex_value->owner != g_pthread_self) {
++	if (mutex_value->Owner() != g_pthread_self) {
+ 		return KERNEL_ERROR_EPERM;
+ 	}
+ 
+diff --git a/src/kernel/waitSlot.h b/src/kernel/waitSlot.h
+index 3922f6b5..356f23c3 100644
+--- a/src/kernel/waitSlot.h
++++ b/src/kernel/waitSlot.h
+@@ -115,7 +115,6 @@ public:
+ 		return micros;
+ 	}
+ 
+-private:
+ 	static void Pause() {
+ #if defined(__x86_64__) || defined(_M_X64)
+ 		_mm_pause();
+@@ -124,6 +123,7 @@ private:
+ #endif
+ 	}
+ 
++private:
+ 	static constexpr uint32_t WAITING  = 0;
+ 	static constexpr uint32_t RELEASED = 1;
+ 	static constexpr uint32_t SLEEPING = 2;
+diff --git a/tests/GuestMutexTests.cpp b/tests/GuestMutexTests.cpp
+new file mode 100644
+index 00000000..728ac6f7
+--- /dev/null
++++ b/tests/GuestMutexTests.cpp
+@@ -0,0 +1,154 @@
++#include "kernel/guestMutex.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <thread>
++#include <vector>
++
++namespace Libs::LibKernel {
++void KernelPollPendingSignalsForCurrentThread() {}
++} // namespace Libs::LibKernel
++
++using Lock  = Libs::LibKernel::GuestMutexLock<int*>;
++using Clock = std::chrono::steady_clock;
++
++namespace {
++
++void Check(bool value, const char* text) {
++	if (!value) {
++		std::fprintf(stderr, "FAILED: %s\n", text);
++		std::abort();
++	}
++}
++
++void Take(Lock& lock, int* self) {
++	if (!lock.TryLock(self)) {
++		Check(lock.Lock(self, nullptr), "a lock without limit is taken");
++	}
++	Check(lock.GetOwner() == self, "who took it owns it");
++}
++
++// Many threads, short holds, some with a time limit that passes: nothing is lost, no one is left waiting.
++void TestExclusion(int threads, int rounds, uint32_t limit) {
++	Lock                     lock;
++	int64_t                  counter = 0; // not atomic: the lock guards it
++	std::atomic<int64_t>     taken {0};
++	std::atomic<int64_t>     missed {0};
++	std::vector<int>         ids(threads);
++	std::vector<std::thread> pool;
++	for (int t = 0; t < threads; t++) {
++		pool.emplace_back([&, t] {
++			int* self = &ids[t];
++			for (int i = 0; i < rounds; i++) {
++				if (limit != 0 && (i + t) % 3 == 0) {
++					const uint32_t micros = limit * static_cast<uint32_t>(i % 4);
++					if (!lock.TryLock(self) && !lock.Lock(self, &micros)) {
++						missed++;
++						continue;
++					}
++				} else {
++					Take(lock, self);
++				}
++				counter++;
++				taken++;
++				for (volatile int k = 0; k < (i * 7 + t) % 200; k = k + 1) {
++				}
++				Check(lock.GetOwner() == self, "it stays with its owner");
++				lock.Unlock();
++			}
++		});
++	}
++	for (auto& t: pool) {
++		t.join();
++	}
++	Check(counter == taken.load() && taken + missed == int64_t {threads} * rounds, "every hold was alone");
++	int last = 0;
++	Check(lock.TryLock(&last), "it is free in the end");
++	lock.Unlock();
++}
++
++// Threads that take it again right after they let go do not keep a waiter out.
++void TestFairness() {
++	Lock              lock;
++	std::atomic<bool> stop {false};
++	int               ids[4] = {};
++	auto              hog    = [&](int* self) {
++        while (!stop) {
++            Take(lock, self);
++            const auto until = Clock::now() + std::chrono::microseconds(300);
++            while (Clock::now() < until) {
++            }
++            lock.Unlock();
++        }
++	};
++	std::thread a(hog, &ids[0]);
++	std::thread b(hog, &ids[1]);
++	auto        worst = Clock::duration::zero();
++	for (int i = 0; i < 50; i++) {
++		const auto start = Clock::now();
++		Take(lock, &ids[2]);
++		worst = std::max(worst, Clock::now() - start);
++		lock.Unlock();
++	}
++	stop = true;
++	a.join();
++	b.join();
++	Check(worst < std::chrono::milliseconds(500), "a waiter gets it although others take it again at once");
++}
++
++void TestTimeout() {
++	Lock     lock;
++	int      a      = 0;
++	int      b      = 0;
++	uint32_t micros = 20000;
++	uint32_t none   = 0;
++	Take(lock, &a);
++	std::thread([&] {
++		Check(!lock.TryLock(&b), "held");
++		Check(!lock.Lock(&b, &none), "no time, no wait");
++		const auto start = Clock::now();
++		Check(!lock.Lock(&b, &micros), "the time passes");
++		Check(Clock::now() - start >= std::chrono::microseconds(micros), "not before its time");
++	}).join();
++	lock.Unlock();
++	Check(lock.TryLock(&b), "a waiter that gave up leaves nothing behind");
++	lock.Unlock();
++}
++
++// The last to let go may delete it at once.
++void TestDelete() {
++	for (int i = 0; i < 3000; i++) {
++		auto*            lock = new Lock;
++		std::atomic<int> left {3};
++		int              ids[3] = {};
++		auto             run    = [&](int* self) {
++            Take(*lock, self);
++            const bool last = left.fetch_sub(1) == 1;
++            lock->Unlock();
++            if (last) {
++                delete lock;
++            }
++		};
++		std::thread a(run, &ids[0]);
++		std::thread b(run, &ids[1]);
++		run(&ids[2]);
++		a.join();
++		b.join();
++	}
++}
++
++} // namespace
++
++int main() {
++	TestTimeout();
++	TestExclusion(2, 40000, 0);
++	TestExclusion(16, 10000, 0);
++	TestExclusion(16, 10000, 5);
++	TestFairness();
++	TestDelete();
++	std::printf("GuestMutexTests: all passed\n");
++	return 0;
++}
+-- 
+2.55.0
+

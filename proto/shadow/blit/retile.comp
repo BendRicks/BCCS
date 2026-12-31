@@ -1,0 +1,24 @@
+// An image into a slice of a guest surface. Table slots: 0 image, 1 the game's bytes, 2 parameters.
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(set = 0, binding = 0) uniform readonly uimage2DArray src;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst8 { uint8_t d[]; } dst8;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst16 { uint16_t d[]; } dst16;
+#include "tile.glsl"
+void main() {
+	const uvec2 q = gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy;
+	if (q.x >= p.w || q.y >= p.h) return;
+	const uint a = Addr(q.x, q.y, p.slice), i = a >> 2;
+	const uvec4 v = imageLoad(src, ivec3(q, 0));
+	if (p.bits == 8u) dst8.d[a] = uint8_t(v.x);
+	else if (p.bits == 16u) dst16.d[a >> 1] = uint16_t(v.x);
+	else {
+		dst.d[i] = v.x;
+		if (p.bits >= 64u) dst.d[i + 1u] = v.y;
+		if (p.bits == 128u) dst.d[i + 2u] = v.z, dst.d[i + 3u] = v.w;
+	}
+}

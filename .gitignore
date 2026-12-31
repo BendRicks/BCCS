@@ -1,0 +1,6 @@
+__pycache__/
+build/
+*.o
+.DS_Store
+BCCS/release/
+proto/native/regdb_tables.h

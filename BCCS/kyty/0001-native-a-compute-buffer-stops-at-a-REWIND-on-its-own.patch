@@ -1,0 +1,712 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:25:29 +0100
+Subject: [PATCH 01/11] native: a compute buffer stops at a REWIND on its own
+ queue, the other queues go on
+
+The worker waited for a REWIND the title had not set valid in a compute buffer; the title waited for a frame meanwhile.
+Now each guest compute queue holds the rest of its buffer and those behind it, as MEC does (RewindHolds).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/native_gpu/nativeGpu.cmake     |  13 ++
+ src/graphics/native_gpu/nativePm4.h         |  10 +
+ src/graphics/native_gpu/nativeRewindHolds.h | 170 ++++++++++++++++
+ src/graphics/native_gpu/nativeShadow.cpp    | 118 ++++++++++-
+ tests/NativeGpuRewindHoldsTests.cpp         | 213 ++++++++++++++++++++
+ 5 files changed, 517 insertions(+), 7 deletions(-)
+ create mode 100644 src/graphics/native_gpu/nativeRewindHolds.h
+ create mode 100644 tests/NativeGpuRewindHoldsTests.cpp
+
+diff --git a/src/graphics/native_gpu/nativeGpu.cmake b/src/graphics/native_gpu/nativeGpu.cmake
+index dc8b83d1..28beeb4e 100644
+--- a/src/graphics/native_gpu/nativeGpu.cmake
++++ b/src/graphics/native_gpu/nativeGpu.cmake
+@@ -124,6 +124,19 @@ if(BUILD_TESTING)
+ 	add_dependencies(kyty_tests native_gpu_jobs_ahead_tests)
+ endif()
+ 
++# Compute buffers cut at a REWIND the title has not set valid yet (nativeRewindHolds.h): synthetic packets, CPU only.
++add_executable(native_gpu_rewind_holds_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/NativeGpuRewindHoldsTests.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativePm4.cpp"
++	"${KYTY_SOURCE_DIR}/graphics/native_gpu/nativeSafeForms.cpp"
++)
++target_include_directories(native_gpu_rewind_holds_tests PRIVATE ${inc_headers})
++
++if(BUILD_TESTING)
++	add_test(NAME native_gpu_rewind_holds COMMAND $<TARGET_FILE:native_gpu_rewind_holds_tests>)
++	add_dependencies(kyty_tests native_gpu_rewind_holds_tests)
++endif()
++
+ # The root helper (tools/bc250-lodhw): the privileged registers the native backend needs (LOD
+ # statistics, KFD TLB flushes). Built with the emulator and shipped next to it with its service
+ # and installer (sudo ./install-helper.sh).
+diff --git a/src/graphics/native_gpu/nativePm4.h b/src/graphics/native_gpu/nativePm4.h
+index 7b74d398..0b4d51c5 100644
+--- a/src/graphics/native_gpu/nativePm4.h
++++ b/src/graphics/native_gpu/nativePm4.h
+@@ -1238,6 +1238,16 @@ public:
+ 	// A compute ring whose queue runs IBs from its own ring (a KFD queue): SetDirectSpans works there too, each span a
+ 	// guest IB stand-in (kGuestIbTag) the submitter makes an IB of the ring. For the next buffer only, as SetDirectSpans.
+ 	void SetRingIbSpans(bool on) { m_ring_ib_spans = on; }
++	// The registers a compute buffer leaves behind, for the rest of one cut at a REWIND (RewindHolds): the other queues'
++	// buffers forwarded in between go through the same copy, while MEC keeps each queue's registers apart.
++	struct ComputeState {
++		RegFile sh, uc;
++	};
++	[[nodiscard]] ComputeState TakeComputeState() const { return {m_sh, m_uc}; }
++	void                       SetComputeState(const ComputeState& state) {
++        m_sh = state.sh;
++        m_uc = state.uc;
++	}
+ 
+ 	// The passthrough: the next buffer's `spans` (in plan order) run as IB2s from the title's memory,
+ 	// CACHE_POLICY 3 (the CPU wrote them, GL2 does not see it). The buffer Forward gets holds only the plan's cuts (an
+diff --git a/src/graphics/native_gpu/nativeRewindHolds.h b/src/graphics/native_gpu/nativeRewindHolds.h
+new file mode 100644
+index 00000000..a04a6205
+--- /dev/null
++++ b/src/graphics/native_gpu/nativeRewindHolds.h
+@@ -0,0 +1,170 @@
++#pragma once
++
++#include "graphics/native_gpu/nativePm4.h"
++
++#include <cstdint>
++#include <deque>
++#include <map>
++#include <span>
++#include <utility>
++
++namespace Libs::Graphics::NativeGpu {
++
++// Compute buffers with a REWIND the title has not set valid yet. A title may submit a compute buffer before it has written
++// all of it, and set each REWIND valid once what follows is there: MEC waits at the REWIND, on that queue only. So what comes
++// before it runs, and the rest and the later buffers of the same queue wait here, while every other queue goes on. Waiting for
++// it on the worker's thread instead stops the whole pipeline, the graphics work the title waits for before it writes the rest
++// included (The Last of Us Part II stopped so while it loaded its first level).
++//
++// Job: buffer, size_dw, queue, stop_at. State: what a queue's rest needs back from before the cut (the forwarder's registers).
++// The worker's thread only.
++template <class Job, class State>
++class RewindHolds {
++public:
++	struct Hold {
++		Job             rest;   // starts at the REWIND
++		std::deque<Job> behind; // submitted to the queue after it
++		State           state {};
++		double          since = 0.0;
++		bool            noted = false;
++	};
++
++	[[nodiscard]] bool Empty() const { return m_holds.empty(); }
++	[[nodiscard]] const std::map<uint32_t, Hold>& Holds() const { return m_holds; }
++
++	// Runs the jobs in order: `forward(Job&)` gets each stretch without a REWIND to wait for; `save(queue)` takes the state at a cut.
++	template <class Forward, class Save>
++	void Run(std::deque<Job> todo, double now, Forward forward, Save save) {
++		while (!todo.empty()) {
++			Job job = std::move(todo.front());
++			todo.pop_front();
++			if (auto held = m_holds.find(job.queue); held != m_holds.end()) {
++				held->second.behind.push_back(std::move(job));
++				continue;
++			}
++			bool       held = false;
++			RewindStop stop;
++			if (job.buffer != nullptr && FindRewindStop(std::span<const uint32_t>(job.buffer, job.size_dw), &stop)) {
++				Job rest     = job;
++				rest.stop_at = nullptr;
++				if (stop.deep != nullptr) {
++					// Down the chain: this job runs up to there; the rest is looked at next.
++					rest.buffer  = stop.deep;
++					rest.size_dw = stop.deep_size;
++					job.stop_at  = stop.deep;
++					todo.push_front(std::move(rest));
++				} else {
++					if (stop.next != nullptr) {
++						if (stop.call && stop.at + 4u < job.size_dw) {
++							Job back     = job; // the caller's dwords after the call, once the target is done
++							back.stop_at = nullptr;
++							back.buffer  = job.buffer + stop.at + 4u;
++							back.size_dw = job.size_dw - stop.at - 4u;
++							todo.push_front(std::move(back));
++						}
++						rest.buffer  = stop.next;
++						rest.size_dw = stop.next_size;
++						todo.push_front(std::move(rest));
++					} else {
++						rest.buffer    = job.buffer + stop.at;
++						rest.size_dw   = job.size_dw - stop.at;
++						Hold& h        = m_holds[job.queue];
++						h.rest         = std::move(rest);
++						h.since        = now;
++						held           = true;
++					}
++					job.size_dw = stop.at;
++				}
++			}
++			const uint32_t queue = job.queue;
++			if (!NothingToRun(job)) {
++				forward(job);
++			}
++			if (held) {
++				m_holds[queue].state = save(queue);
++			}
++		}
++	}
++
++	// The queues whose REWIND the title has set valid by now go on: `restore(state)`, then the rest and what waited behind it.
++	// How many did.
++	template <class Forward, class Save, class Restore>
++	size_t Resume(double now, Forward forward, Save save, Restore restore) {
++		size_t resumed = 0;
++		for (auto it = m_holds.begin(); it != m_holds.end();) {
++			if (!Valid(it->second.rest.buffer)) {
++				++it;
++				continue;
++			}
++			Hold hold = std::move(it->second);
++			it        = m_holds.erase(it);
++			resumed++;
++			restore(hold.state);
++			// The REWIND itself is done with (MEC goes on past a valid one).
++			std::deque<Job> todo = std::move(hold.behind);
++			hold.rest.buffer += 2;
++			hold.rest.size_dw -= 2;
++			if (hold.rest.size_dw != 0) {
++				todo.push_front(std::move(hold.rest));
++			}
++			const uint32_t queue = it != m_holds.end() ? it->first : 0;
++			const bool     more  = it != m_holds.end();
++			Run(std::move(todo), now, forward, save); // may hold this queue again
++			it = more ? m_holds.find(queue) : m_holds.end();
++		}
++		return resumed;
++	}
++
++	void NoteStale(double now, double after, void (*note)(uint32_t queue, const Hold& hold)) {
++		for (auto& [queue, hold]: m_holds) {
++			if (!hold.noted && now - hold.since > after) {
++				hold.noted = true;
++				note(queue, hold);
++			}
++		}
++	}
++
++	static bool Valid(const uint32_t* rewind) { return (__atomic_load_n(&rewind[1], __ATOMIC_ACQUIRE) & 0x80000000u) != 0; }
++
++private:
++	// Only valid REWINDs and chains up to the job's end (or its stop down the chain): there is nothing for the GPU in it.
++	static bool NothingToRun(const Job& job) {
++		if (job.buffer == nullptr) {
++			return false; // Kyty's own
++		}
++		const uint32_t* w    = job.buffer;
++		uint32_t        size = job.size_dw;
++		for (uint32_t hops = 0; hops < 65536u;) {
++			if (job.stop_at != nullptr && w == job.stop_at) {
++				return true;
++			}
++			if (size == 0) {
++				return true;
++			}
++			const uint32_t op = (w[0] >> 8u) & 0xffu;
++			if ((w[0] >> 30u) != 3u) {
++				return false;
++			}
++			if (op == 0x59u && size >= 2) { // REWIND
++				w += 2;
++				size -= 2;
++			} else if (op == 0x3fu && size >= 4 && (w[3] & (1u << 20u)) != 0) { // INDIRECT_BUFFER, a chain
++				const auto*    target = reinterpret_cast<const uint32_t*>((static_cast<uint64_t>(w[2]) << 32u) | (w[1] & ~3u));
++				const uint32_t dwords = w[3] & 0xfffffu;
++				if (target == nullptr) {
++					return false;
++				}
++				w    = target;
++				size = dwords;
++				hops++;
++			} else {
++				return false;
++			}
++		}
++		return false;
++	}
++
++	std::map<uint32_t, Hold> m_holds; // by guest queue
++};
++
++} // namespace Libs::Graphics::NativeGpu
+diff --git a/src/graphics/native_gpu/nativeShadow.cpp b/src/graphics/native_gpu/nativeShadow.cpp
+index 9e3db383..74df472f 100644
+--- a/src/graphics/native_gpu/nativeShadow.cpp
++++ b/src/graphics/native_gpu/nativeShadow.cpp
+@@ -4,6 +4,7 @@
+ #include "graphics/native_gpu/nativeJobsAhead.h"
+ #include "graphics/native_gpu/nativePm4.h"
+ #include "graphics/native_gpu/nativeRecord.h"
++#include "graphics/native_gpu/nativeRewindHolds.h"
+ #include "graphics/native_gpu/nativeSafeForms.h"
+ #include "graphics/native_gpu/nativeSubmit.h" // KYTY_GEM_BACKING_SUPPORTED + NativeSubmitter
+ #include "graphics/native_gpu/nativeWatch.h"
+@@ -108,6 +109,9 @@ double                g_rewind_stop_t0 = 0.0;
+ // ShadowRewindSet: the REWIND the worker waits for (LabelPipeline::m_rewind_rest), and the title's calls that set it valid.
+ std::atomic<const uint32_t*> g_rewind_waited {nullptr};
+ std::atomic<uint64_t>        g_rewind_hle_wakes {0};
++// The same for the compute queues that wait for one each (RewindHolds); a queue past the last place is only polled.
++std::array<std::atomic<const uint32_t*>, 16> g_rewind_waited_acb {};
++std::atomic<uint64_t>                        g_rewind_acb_stops {0};
+ std::atomic<uint64_t> g_dcb_guest_dw {0};
+ std::atomic<uint64_t> g_dcb_queued_us {0};
+ // Compute buffers through the label pipeline since the last flip report: how many, how long they sat queued before the
+@@ -1717,7 +1721,7 @@ public:
+ 			RecordBuffer b;
+ 			b.frame    = frame;
+ 			b.va       = reinterpret_cast<uint64_t>(guest.data());
+-			b.stop     = reinterpret_cast<uint64_t>(m_passthrough_stop);
++			b.stop     = reinterpret_cast<uint64_t>(acb ? m_acb_stop : m_passthrough_stop);
+ 			b.mark     = acb ? 0u : m_dcb_scan.mark;
+ 			b.finished = acb ? 0u : m_dcb_scan.finished;
+ 			b.dwords   = static_cast<uint32_t>(guest.size());
+@@ -3175,6 +3179,19 @@ public:
+ 		std::lock_guard<std::mutex> lock(m_mutex);
+ 		m_passthrough_stop = stop;
+ 	}
++	// The same for the next ACB (it may be forwarded between the parts of a DCB with a stop of its own).
++	void SetAcbStop(const uint32_t* stop) {
++		std::lock_guard<std::mutex> lock(m_mutex);
++		m_acb_stop = stop;
++	}
++	Pm4Forwarder::ComputeState TakeComputeState() {
++		std::lock_guard<std::mutex> lock(m_mutex);
++		return m_acb_forwarder.TakeComputeState();
++	}
++	void SetComputeState(const Pm4Forwarder::ComputeState& state) {
++		std::lock_guard<std::mutex> lock(m_mutex);
++		m_acb_forwarder.SetComputeState(state);
++	}
+ 	void NoteGuestDcb() {
+ 		const double now = NowSecShadow();
+ 		m_trace_guest_dcb.store(now, std::memory_order_relaxed);
+@@ -6900,6 +6917,7 @@ private:
+ 		opt.ring     = SafeForms::Ring::Acb;
+ 		opt.plan     = true;
+ 		opt.acb_plan = true;
++		opt.stop_va  = reinterpret_cast<uint64_t>(m_acb_stop);
+ 		opt.keep_ctx = &keep_none;
+ 		opt.keep_sh  = &keep_all;
+ 		opt.read     = [this](uint64_t va, void* dst, size_t bytes) { return static_cast<size_t>(ReadGuest(va, dst, bytes)); };
+@@ -6910,9 +6928,11 @@ private:
+ 		RecordReads(&opt);
+ 		SafeForms::BufferResult& scan = m_scan;
+ 		SafeForms::ScanBuffer(reinterpret_cast<uint64_t>(guest.data()), static_cast<uint32_t>(guest.size()), opt, &scan);
+-		// A REWIND the title has not set valid: MEC waits there until it does; the plan is made again once it has.
++		// A REWIND the title has not set valid: MEC waits there until it does; the plan is made again once it has. The worker has
++		// cut the buffer at those it finds (RewindHolds), so this is only for one it does not look for (in a COND_EXEC range).
+ 		for (uint32_t again = 0; again < 64 && scan.plan.refuse == SafeForms::Refuse::None && scan.plan.partial && !scan.plan.items.empty() &&
+-		                         scan.plan.items.back().kind == SafeForms::Item::GateRewind;
++		                         scan.plan.items.back().kind == SafeForms::Item::GateRewind &&
++		                         (m_acb_stop == nullptr || scan.plan.items.back().va != reinterpret_cast<uint64_t>(m_acb_stop));
+ 		     again++) {
+ 			if (!WaitForRewindValid(reinterpret_cast<const uint32_t*>(scan.plan.items.back().addr))) {
+ 				return refuse("a REWIND the title did not set valid");
+@@ -6959,7 +6979,7 @@ private:
+ 		}
+ 		// The plan's cuts (interrupts, CPU waits, marker NOPs) go to the passthrough through the stream; its IB calls and chains are
+ 		// laid out as their targets' segments, each an IB of the queue's ring: MEC never runs an INDIRECT_BUFFER of the title.
+-		if (const char* bad = m_passthrough.Lay(scan.plan, reinterpret_cast<uint64_t>(m_passthrough_stop), PassthroughGuest(), &m_acb_stream, true); bad != nullptr) {
++		if (const char* bad = m_passthrough.Lay(scan.plan, reinterpret_cast<uint64_t>(m_acb_stop), PassthroughGuest(), &m_acb_stream, true); bad != nullptr) {
+ 			return refuse(bad);
+ 		}
+ 		for (const DirectSpan& sp: m_passthrough.spans) {
+@@ -8493,6 +8513,7 @@ private:
+ 	uint64_t                     m_passthrough_refused_n = 0; // ... since the last flip stats
+ 	uint64_t                     m_passthrough_why_logged    = 0;
+ 	const uint32_t*              m_passthrough_stop       = nullptr; // SetPassthroughStop
++	const uint32_t*              m_acb_stop               = nullptr; // SetAcbStop
+ 	std::atomic<bool>            m_passthrough_active {false};
+ 	std::string                  m_passthrough_refused;
+ 	bool                         m_passthrough_slot = false; // Plan::slot_pushed of the last DCB
+@@ -8988,6 +9009,9 @@ private:
+ 					// A direct frame's stream holds the title's buffers handed over together: it ends at the flip, or
+ 					// here once the title has handed over nothing more.
+ 					idle_close = m_jobs.empty();
++				} else if (!m_acb_holds.Empty()) {
++					m_cv.wait_for(lock, std::chrono::microseconds(2000), [this] { return !m_jobs.empty() || m_wake; });
++					m_wake = false;
+ 				} else {
+ 					m_cv.wait(lock, [this] { return !m_jobs.empty(); });
+ 				}
+@@ -9026,7 +9050,7 @@ private:
+ 				}
+ 				m_round.swap(round);
+ 			}
+-			bool round_work = false;
++			bool round_work = ResumeCompute();
+ 			while (!m_round.empty()) {
+ 				round_work = true;
+ 				// Out of the deque first: ForwardComputeAhead takes jobs from the middle of it.
+@@ -9088,6 +9112,10 @@ private:
+ 				if (job.buffer != nullptr && job.queue == 0 && Shadow::Instance().PassthroughActive()) {
+ 					ForwardComputeAhead(0);
+ 				}
++				if (job.buffer != nullptr && IsGuestComputeQueue(job.queue)) {
++					ForwardCompute(std::move(job), picked);
++					continue;
++				}
+ 				Forward(job, picked);
+ 			}
+ 			// A cross-ring wait stays on the CPU until the writer's CS ioctl has returned, then the
+@@ -9114,7 +9142,7 @@ private:
+ 			FlipsAhead();
+ 			// The freeze bench cuts its frame here, where a flip's batch has gone.
+ 			if (Shadow::Instance().FreezeOn() || DemandedFreeze().load(std::memory_order_relaxed) != 0) {
+-				const bool quiet = m_held == 0 && !m_rewind_rest && !Shadow::Instance().StreamActive();
++				const bool quiet = m_held == 0 && !m_rewind_rest && m_acb_holds.Empty() && !Shadow::Instance().StreamActive();
+ 				Shadow::Instance().FreezeRoundEnd(std::exchange(m_freeze_flip, false), quiet);
+ 			} else {
+ 				m_freeze_flip = false;
+@@ -9134,6 +9162,62 @@ private:
+ 		}
+ 	}
+ 
++	// A guest compute buffer: up to the first REWIND the title has not set valid yet, the rest once it has (RewindHolds).
++	// KYTY_NATIVE_GPU_ACB_REWIND=0: the worker waits for the REWIND, as before.
++	void ForwardCompute(Job&& job, double picked) {
++		static const bool on = !EnvIs("KYTY_NATIVE_GPU_ACB_REWIND", "0");
++		if (!on || !m_native) {
++			Forward(job, picked);
++			return;
++		}
++		std::deque<Job> todo;
++		todo.push_back(std::move(job));
++		m_acb_holds.Run(
++		    std::move(todo), picked, [this, picked](Job& part) { Forward(part, picked); }, [this](uint32_t queue) { return NoteAcbStop(queue); });
++		PublishAcbHolds();
++	}
++
++	// The compute queues whose REWIND the title has set valid go on; true when one did.
++	bool ResumeCompute() {
++		if (m_acb_holds.Empty()) {
++			return false;
++		}
++		const double now     = NowSecShadow();
++		const size_t resumed = m_acb_holds.Resume(
++		    now, [this, now](Job& part) { part.avail = now; Forward(part, now); }, [this](uint32_t queue) { return NoteAcbStop(queue); },
++		    [](const Pm4Forwarder::ComputeState& state) { Shadow::Instance().SetComputeState(state); });
++		if (resumed != 0) {
++			PublishAcbHolds();
++		}
++		m_acb_holds.NoteStale(now, 10.0, [](uint32_t queue, const AcbHolds::Hold& hold) {
++			std::fprintf(stderr, "native shadow: compute queue 0x%x waits for the REWIND at %p for 10 s, %zu buffers behind it\n", queue,
++			             static_cast<const void*>(hold.rest.buffer), hold.behind.size());
++		});
++		return resumed != 0;
++	}
++
++	Pm4Forwarder::ComputeState NoteAcbStop(uint32_t queue) {
++		if (g_rewind_acb_stops.fetch_add(1, std::memory_order_relaxed) < 4) {
++			std::fprintf(stderr, "native shadow: a compute buffer of queue 0x%x stops at a REWIND the title has not set valid: the rest "
++			                     "and the buffers behind it wait for the REWIND, the other queues go on\n", queue);
++		}
++		return Shadow::Instance().TakeComputeState();
++	}
++
++	// For ShadowRewindSet. A REWIND set valid before this is seen by the next look at it (Work's poll).
++	void PublishAcbHolds() {
++		size_t i = 0;
++		for (const auto& [queue, hold]: m_acb_holds.Holds()) {
++			if (i == g_rewind_waited_acb.size()) {
++				break;
++			}
++			g_rewind_waited_acb[i++].store(hold.rest.buffer, std::memory_order_release);
++		}
++		for (; i < g_rewind_waited_acb.size(); i++) {
++			g_rewind_waited_acb[i].store(nullptr, std::memory_order_relaxed);
++		}
++	}
++
+ 	void Forward(Job& job, double picked) {
+ 		struct TraceScope {
+ 			uint64_t outer;
+@@ -9193,6 +9277,8 @@ private:
+ 		// there reads by the time of the scan.
+ 		if (direct) {
+ 			Shadow::Instance().SetPassthroughStop(job.stop_at);
++		} else if (done->acb) {
++			Shadow::Instance().SetAcbStop(job.stop_at);
+ 		}
+ 		// A direct DCB carries on in its frame's gfx stream: one job with one head, which a piece gets only at the front
+ 		// of a CS; the rest of the job starts where the CP left the previous buffer.
+@@ -9328,6 +9414,9 @@ private:
+ 		if (!on || !m_acb_rings || !AllWaitsOnGpu()) {
+ 			return;
+ 		}
++		if (ResumeCompute()) {
++			m_forwarding = gfx_queue;
++		}
+ 		const auto takes = [](const Job& j) { return j.buffer != nullptr && IsGuestComputeQueue(j.queue); };
+ 		const auto stops = [](const Job& j) { return j.buffer == nullptr; };
+ 		std::vector<Job> ahead;
+@@ -9341,7 +9430,7 @@ private:
+ 		g_acb_ahead.fetch_add(ahead.size(), std::memory_order_relaxed);
+ 		const double picked = NowSecShadow();
+ 		for (Job& job: ahead) {
+-			Forward(job, picked);
++			ForwardCompute(std::move(job), picked);
+ 		}
+ 		m_forwarding = gfx_queue;
+ 	}
+@@ -10258,6 +10347,9 @@ private:
+ 	// jobs submitted after it: they wait for the REWIND as the CP would, compute queues go on (worker thread only).
+ 	std::optional<Job>                      m_rewind_rest;
+ 	std::deque<Job>                         m_rewind_behind;
++	// The same for each guest compute queue (worker thread only).
++	using AcbHolds = RewindHolds<Job, Pm4Forwarder::ComputeState>;
++	AcbHolds                                m_acb_holds;
+ 	uint32_t                                m_rewind_stops = 0;
+ 	bool                                    m_native  = false;
+ 	bool                                    m_acb_rings = false;
+@@ -10510,6 +10602,18 @@ void ShadowRewindSet(const uint32_t* cmd) {
+ 	if (cmd == g_rewind_waited.load(std::memory_order_acquire)) {
+ 		g_rewind_hle_wakes.fetch_add(1, std::memory_order_relaxed);
+ 		LabelPipeline::Instance().WakeForRewind();
++		return;
++	}
++	for (const auto& waited: g_rewind_waited_acb) {
++		const uint32_t* at = waited.load(std::memory_order_acquire);
++		if (at == nullptr) {
++			break;
++		}
++		if (at == cmd) {
++			g_rewind_hle_wakes.fetch_add(1, std::memory_order_relaxed);
++			LabelPipeline::Instance().WakeForRewind();
++			break;
++		}
+ 	}
+ }
+ 
+diff --git a/tests/NativeGpuRewindHoldsTests.cpp b/tests/NativeGpuRewindHoldsTests.cpp
+new file mode 100644
+index 00000000..a0cb7430
+--- /dev/null
++++ b/tests/NativeGpuRewindHoldsTests.cpp
+@@ -0,0 +1,213 @@
++#include "graphics/native_gpu/nativeRewindHolds.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <string>
++#include <vector>
++
++using Libs::Graphics::NativeGpu::RewindHolds;
++
++namespace {
++
++void Check(bool value, const char* message) {
++	if (!value) {
++		std::fprintf(stderr, "NativeGpuRewindHoldsTests: failed: %s\n", message);
++		std::abort();
++	}
++}
++
++struct Job {
++	const uint32_t* buffer  = nullptr;
++	uint32_t        size_dw = 0;
++	uint32_t        queue   = 0;
++	const uint32_t* stop_at = nullptr;
++};
++
++constexpr uint32_t Pkt3(uint32_t op, uint32_t body) {
++	return 0xc0000000u | ((body - 1u) << 16u) | (op << 8u);
++}
++
++struct Buffer {
++	std::vector<uint32_t> w = std::vector<uint32_t>();
++	Buffer() { w.reserve(256); } // chains point into it
++	uint32_t* At(size_t dw) { return w.data() + dw; }
++	size_t    Nop(uint32_t id) { // a stretch of work, told by its id
++		w.insert(w.end(), {Pkt3(0x10, 1), id});
++		return w.size() - 2;
++	}
++	size_t Rewind(bool valid = false) {
++		w.insert(w.end(), {Pkt3(0x59, 1), valid ? 0x80000000u : 0u});
++		return w.size() - 2;
++	}
++	void Ib(const Buffer& to, bool chain) {
++		const auto va = reinterpret_cast<uint64_t>(to.w.data());
++		w.insert(w.end(), {Pkt3(0x3f, 3), static_cast<uint32_t>(va), static_cast<uint32_t>(va >> 32u),
++		                   static_cast<uint32_t>(to.w.size()) | (chain ? 1u << 20u : 0u)});
++	}
++	[[nodiscard]] Job Submit(uint32_t queue) const { return {w.data(), static_cast<uint32_t>(w.size()), queue, nullptr}; }
++};
++
++// Runs jobs as a compute queue would and writes down the ids in order, "queue:id ".
++struct Bench {
++	RewindHolds<Job, int> holds;
++	std::string           ran;
++	int                   state = 0; // the shared copy: the id that ran last
++
++	void Walk(const Job& job, const uint32_t* w, uint32_t size) {
++		while (size != 0 && w != job.stop_at) {
++			const uint32_t op  = (w[0] >> 8u) & 0xffu;
++			const uint32_t len = ((w[0] >> 16u) & 0x3fffu) + 2u;
++			if (op == 0x10u) {
++				ran += std::to_string(job.queue) + ":" + std::to_string(w[1]) + " ";
++				state = static_cast<int>(w[1]);
++			} else if (op == 0x59u) {
++				Check((w[1] >> 31u) != 0, "never past a REWIND not valid");
++			} else if (op == 0x3fu) {
++				const auto* to = reinterpret_cast<const uint32_t*>((static_cast<uint64_t>(w[2]) << 32u) | w[1]);
++				Walk(job, to, w[3] & 0xfffffu);
++				if ((w[3] & (1u << 20u)) != 0) {
++					return;
++				}
++			}
++			w += len;
++			size -= len;
++		}
++	}
++	void Forward(Job& job) {
++		const std::string before = ran;
++		Walk(job, job.buffer, job.size_dw);
++		Check(ran != before, "nothing empty is forwarded");
++	}
++	void Submit(const Job& job) {
++		holds.Run({job}, 0.0, [this](Job& j) { Forward(j); }, [this](uint32_t) { return state; });
++	}
++	size_t Resume() {
++		return holds.Resume(0.0, [this](Job& j) { Forward(j); }, [this](uint32_t) { return state; }, [this](int s) { state = s; });
++	}
++	std::string Take() { return std::exchange(ran, {}); }
++};
++
++void TestPlain() {
++	Bench  t;
++	Buffer a;
++	a.Nop(1);
++	a.Rewind(true);
++	a.Nop(2);
++	t.Submit(a.Submit(32));
++	Check(t.Take() == "32:1 32:2 " && t.holds.Empty(), "a buffer whose REWINDs are valid runs whole");
++}
++
++void TestCutAndOrder() {
++	Bench  t;
++	Buffer a, b, c;
++	a.Nop(1);
++	const size_t first = a.Rewind();
++	a.Nop(2);
++	const size_t second = a.Rewind();
++	a.Nop(3);
++	b.Nop(4);
++	c.Nop(5);
++	t.Submit(a.Submit(32));
++	t.Submit(b.Submit(32));
++	t.Submit(c.Submit(33));
++	Check(t.Take() == "32:1 33:5 ", "what comes before runs, the queue's next buffer waits, another queue goes on");
++	Check(t.Resume() == 0 && t.Take().empty(), "nothing before the title sets it");
++	a.At(first)[1] = 0x80000000u;
++	Check(t.Resume() == 1 && t.Take() == "32:2 " && !t.holds.Empty(), "on to the next REWIND");
++	a.At(second)[1] = 0x80000000u;
++	Check(t.Resume() == 1 && t.Take() == "32:3 32:4 " && t.holds.Empty(), "the rest, then the buffer behind it");
++}
++
++void TestStateComesBack() {
++	Bench  t;
++	Buffer a, c;
++	a.Nop(1);
++	const size_t at = a.Rewind();
++	const size_t again = a.Rewind();
++	a.Nop(2);
++	c.Nop(5);
++	t.Submit(a.Submit(32));
++	t.Submit(c.Submit(33));
++	Check(t.state == 5, "the other queue left its own");
++	a.At(at)[1] = 0x80000000u;
++	Check(t.Resume() == 1 && t.Take() == "32:1 33:5 ", "two REWINDs in a row: nothing between them");
++	Check(t.state == 1 && t.holds.Holds().begin()->second.state == 1, "the queue's state is back, and kept over the second");
++	a.At(again)[1] = 0x80000000u;
++	t.Resume();
++	Check(t.Take() == "32:2 ", "the rest");
++}
++
++void TestChain() {
++	Bench  t;
++	Buffer a, b, c;
++	const size_t late = (c.Rewind());
++	c.Nop(3);
++	b.Nop(2);
++	b.Ib(c, true);
++	a.Nop(1);
++	a.Ib(b, true);
++	t.Submit(a.Submit(32));
++	Check(t.Take() == "32:1 32:2 " && !t.holds.Empty(), "down the chain up to the REWIND");
++	c.At(late)[1] = 0x80000000u;
++	t.Resume();
++	Check(t.Take() == "32:3 " && t.holds.Empty(), "the rest from there");
++}
++
++void TestOnlyChainIsNotForwarded() {
++	Bench  t;
++	Buffer a, b;
++	const size_t late = b.Rewind();
++	b.Nop(2);
++	a.Rewind(true);
++	a.Ib(b, true);
++	t.Submit(a.Submit(32));
++	Check(t.Take().empty() && !t.holds.Empty(), "a chain to a REWIND alone is no work");
++	b.At(late)[1] = 0x80000000u;
++	t.Resume();
++	Check(t.Take() == "32:2 ", "the rest");
++}
++
++void TestCall() {
++	Bench  t;
++	Buffer a, b;
++	b.Nop(2);
++	const size_t late = b.Rewind();
++	b.Nop(3);
++	a.Nop(1);
++	a.Ib(b, false);
++	a.Nop(4);
++	t.Submit(a.Submit(32));
++	Check(t.Take() == "32:1 32:2 ", "into the call up to its REWIND");
++	b.At(late)[1] = 0x80000000u;
++	t.Resume();
++	Check(t.Take() == "32:3 32:4 " && t.holds.Empty(), "the rest of the target, then the caller's");
++}
++
++void TestTwoQueues() {
++	Bench  t;
++	Buffer a, b;
++	const size_t ra = a.Rewind(), rb = b.Rewind();
++	a.Nop(1);
++	b.Nop(2);
++	t.Submit(a.Submit(32));
++	t.Submit(b.Submit(33));
++	b.At(rb)[1] = 0x80000000u;
++	Check(t.Resume() == 1 && t.Take() == "33:2 ", "each queue by its own REWIND");
++	a.At(ra)[1] = 0x80000000u;
++	Check(t.Resume() == 1 && t.Take() == "32:1 " && t.holds.Empty(), "and the other");
++}
++
++} // namespace
++
++int main() {
++	TestPlain();
++	TestCutAndOrder();
++	TestStateComesBack();
++	TestChain();
++	TestOnlyChainIsNotForwarded();
++	TestCall();
++	TestTwoQueues();
++	std::printf("NativeGpuRewindHoldsTests: ok\n");
++	return 0;
++}
+-- 
+2.55.0
+

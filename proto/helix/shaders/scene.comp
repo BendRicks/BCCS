@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// The game's frame as an upscaler wants it: linear colour, depth, and motion in pixels from this frame to the last one,
+// worked out from the depth and the two cameras.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D tFinal;
+layout(set = 0, binding = 1) uniform texture2D tDepth;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D oColour;
+layout(set = 0, binding = 3, r32f) writeonly uniform image2D oDepth;
+layout(set = 0, binding = 4, rg16f) writeonly uniform image2D oMotion;
+layout(set = 0, binding = 5, r16f) writeonly uniform image2D oLuma; // half the size, as it is seen
+layout(push_constant) uniform P {
+	vec4  row0, row1, row3; // this frame's clip space -> the last one's
+	vec4  scale;            // xy: the buffer's depth to that of clip space
+	uvec4 size;             // width, height; where it begins in tFinal
+};
+vec3 Linear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045))); }
+void main() {
+	const uvec2 p = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(p, size.xy))) return;
+	imageStore(oColour, ivec2(p), vec4(Linear(texelFetch(tFinal, ivec2(p + size.zw), 0).rgb), 1));
+	if (((p.x | p.y) & 1) == 0) {
+		float sum = 0;
+		for (int i = 0; i < 4; i++) sum += dot(texelFetch(tFinal, ivec2(min(p + uvec2(i & 1, i >> 1), size.xy - 1) + size.zw), 0).rgb, vec3(0.075, 0.147, 0.028));
+		imageStore(oLuma, ivec2(p >> 1), vec4(sum));
+	}
+	const float raw = texelFetch(tDepth, ivec2(p), 0).r;
+	imageStore(oDepth, ivec2(p), vec4(raw));
+	const vec2 ndc = vec2((p.x + 0.5) / size.x * 2 - 1, 1 - (p.y + 0.5) / size.y * 2);
+	const vec4 q = vec4(ndc, raw * scale.x + scale.y, 1);
+	const vec2 v = vec2(dot(row0, q), dot(row1, q)) / max(dot(row3, q), 1e-4) - ndc;
+	imageStore(oMotion, ivec2(p), vec4(v * vec2(0.5, -0.5) * vec2(size.xy), 0, 0));
+}

@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:30:41 +0100
+Subject: [PATCH 10/11] Native GPU: a chain that stands still ends when Kyty
+ has drawn something behind it
+
+With the game menu, a dialog or a toast over the title a flip is drawn at its interrupt, not ahead of the next frame. On the
+graphics ring it then waits behind the next frame's open chain, and that frame waits for the label the title writes once
+the flip was shown. Only the chain's age ended that, after 3 s: the title froze for as long the first time the menu came up.
+Submissions and presents of Kyty's own are counted; a chain that waits on a held piece ends when there was one since its
+head, or when it has got nothing for 50 ms.
+
+The Last of Us Part II, the menu opened and closed 18 times in a minute: one freeze of 3 s before, none in three runs now,
+60 fps either way.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../host_gpu/renderer/commandScheduler.cpp    |  3 ++
+ src/graphics/native_gpu/nativeShadow.cpp      | 38 +++++++++++++++++--
+ src/graphics/native_gpu/nativeShadow.h        |  4 ++
+ .../presentation/window/swapchain.cpp         |  1 +
+ 4 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index b8276b6e..dd867bdc 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -3,6 +3,7 @@
+ #include "common/assert.h"
+ #include "common/debugCounters.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/native_gpu/nativeShadow.h"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -358,6 +359,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+ 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+ 	}
+ 
++	NativeGpu::ShadowNoteHostSubmit();
++
+ 	m_command.m_buffer = nullptr;
+ 	return tick;
+ }
+diff --git a/src/graphics/native_gpu/nativeShadow.cpp b/src/graphics/native_gpu/nativeShadow.cpp
+index 4395995a..83bbd02f 100644
+--- a/src/graphics/native_gpu/nativeShadow.cpp
++++ b/src/graphics/native_gpu/nativeShadow.cpp
+@@ -116,6 +116,8 @@ std::atomic<uint64_t>                        g_rewind_acb_stops {0};
+ // One of those was set valid: its queue goes on before the worker's next job (LabelPipeline::ResumeSet), and the scan of a
+ // graphics buffer ends its part there. What the rest of such a buffer does is often what the graphics queue waits for.
+ std::atomic<bool> g_rewind_acb_set {false};
++// ShadowNoteHostSubmit: Kyty's own Vulkan submissions. They go to the title's graphics ring.
++std::atomic<uint32_t> g_host_submits {0};
+ std::atomic<uint64_t> g_dcb_guest_dw {0};
+ std::atomic<uint64_t> g_dcb_queued_us {0};
+ // Compute buffers through the label pipeline since the last flip report: how many, how long they sat queued before the
+@@ -3471,9 +3473,9 @@ public:
+ 			if (m_stream_chunks != 0 || m_stream_fallbacks != 0) {
+ 				std::fprintf(stderr,
+ 				             "native shadow: streamed DCB chunks so far: %llu, chains ended early for want of a slot: %llu, "
+-				             "%.1f ms waited for the CP to free a trampoline, %llu ended for a slot wait\n",
++				             "%.1f ms waited for the CP to free a trampoline, %llu ended for a slot wait or Kyty's own drawing (%llu)\n",
+ 				             static_cast<unsigned long long>(m_stream_chunks), static_cast<unsigned long long>(m_stream_fallbacks),
+-				             m_stream_wait_s * 1e3, static_cast<unsigned long long>(m_stream_breaks));
++				             m_stream_wait_s * 1e3, static_cast<unsigned long long>(m_stream_breaks), static_cast<unsigned long long>(m_stream_yields));
+ 			}
+ 			static const char* const kReason[kHoldReasons] = {"cross-ring unsubmitted", "write does not satisfy", "CPU writer",
+ 			                                                  "partial cover", "no writer yet", "no native form"};
+@@ -4293,18 +4295,31 @@ public:
+ #endif
+ 	}
+ 
+-	void EndOpenStream() {
++	void EndOpenStream(bool host_behind = false) {
+ #if KYTY_GEM_BACKING_SUPPORTED
+ 		std::lock_guard<std::mutex> lock(m_mutex);
+ 		if (m_stream == StreamState::Cont) {
+ 			PublishStreamLocked(m_stream_pending, 0, 0);
+ 			m_stream_breaks++;
++			m_stream_yields += host_behind ? 1u : 0u;
+ 		}
+ 		m_stream       = StreamState::Off;
+ 		m_cp_stream_on = false;
+ #endif
+ 	}
+ 
++	// Kyty drew something of its own since the open chain's head went to the ring: it runs only once the chain ends. A flip
++	// not drawn ahead of the next frame (the game menu or a toast over it) is one, and the title's next frame may wait for
++	// the label written when that flip is shown. A chain that stands still then has to end, or both stand still.
++	// So does one that has got nothing for 50 ms, whatever is behind it: the CP has nothing to lose by then.
++	// KYTY_NATIVE_GPU_STREAM_YIELD=0: it ends by its age (KYTY_NATIVE_GPU_STREAM_MAX_MS), as before.
++	bool HostBehindStream() {
++		static const bool on = !EnvIs("KYTY_NATIVE_GPU_STREAM_YIELD", "0");
++		std::lock_guard<std::mutex> lock(m_mutex);
++		return on && m_stream == StreamState::Cont &&
++		       (g_host_submits.load(std::memory_order_acquire) != m_stream_host_mark || NowSecShadow() - m_stream_part_t > 0.05);
++	}
++
+ 	// Waits for the last CS submitted to tracker `slot`. True when that ring is idle (or nothing was
+ 	// submitted there). Each ring has its own fence. A timeout or a fence error is a GPU failure (OnGpuFailureLocked).
+ 	bool WaitSlot(uint32_t slot) {
+@@ -5975,6 +5990,7 @@ private:
+ 			return;
+ 		}
+ 		NoteStream('P', n, va, len);
++		m_stream_part_t = NowSecShadow();
+ 		// KYTY_NATIVE_GPU_SPAN_DUMP: the gfx buffers forwarded so far reach the CP with this chunk.
+ 		if (m_trace_gpu && va != 0) {
+ 			const double now = NowSecShadow();
+@@ -6029,6 +6045,7 @@ private:
+ 				AppendStreamWaitLocked(batch, n, hcs != nullptr && hcs->EndOn(false));
+ 			}
+ 			const uint64_t before = m_last_seq;
++			m_stream_host_mark    = g_host_submits.load(std::memory_order_acquire);
+ 			SubmitBufferLocked(batch, 0, true); // it chains on: the job ends where the stream does
+ 			if (m_disabled || m_last_seq == before) {
+ 				m_stream = StreamState::Off; // the CS never ran: no CP waits for the trampoline
+@@ -6040,6 +6057,7 @@ private:
+ 			m_stream_pending  = n;
+ 			m_stream          = StreamState::Cont;
+ 			m_stream_head_t   = NowSecShadow();
++			m_stream_part_t   = m_stream_head_t;
+ 			m_watch_stream_open.store(true, std::memory_order_release);
+ 			m_stream_chunks++;
+ 			return;
+@@ -8011,6 +8029,9 @@ private:
+ 	uint64_t    m_stream_chunks     = 0;
+ 	uint64_t    m_stream_fallbacks  = 0;
+ 	double      m_stream_wait_s     = 0.0;    // spent waiting for the CP to free a trampoline
++	uint32_t    m_stream_host_mark  = 0;      // g_host_submits when the chain's head went to the ring
++	double      m_stream_part_t     = 0.0;    // when the chain last got a part
++	uint64_t    m_stream_yields     = 0;      // chains ended standing still, for Kyty's own drawing behind them (HostBehindStream)
+ 	uint64_t    m_stream_breaks     = 0;      // chains ended because a submission had to wait for a slot
+ 	struct StreamEvent {
+ 		double   t    = 0.0;
+@@ -9052,7 +9073,7 @@ private:
+ 					const bool open = m_rewind_rest && m_rewind_rest->continues;
+ 					m_cv.wait_for(lock, open ? std::chrono::microseconds(100) : m_rewind_rest ? poll : HoldPoll(),
+ 					              [this] { return !m_jobs.empty() || m_wake; });
+-					if (open && Shadow::Instance().StreamCloseWanted(0.5)) {
++					if (open && (Shadow::Instance().StreamCloseWanted(0.5) || Shadow::Instance().HostBehindStream())) {
+ 						// KeepResident waits for an idle GPU, or the title takes long: the CP stops waiting on our trampoline.
+ 						Shadow::Instance().EndOpenStream();
+ 						m_rewind_rest->continues = false;
+@@ -9186,6 +9207,11 @@ private:
+ 				m_last_cs.store(Shadow::Instance().TakeLastSeq(), std::memory_order_release);
+ 				m_appended = false;
+ 			}
++			// The pumps are done and the graphics queue still waits on a label: what Kyty has queued behind the chain goes first.
++			if (const auto held = m_pending.find(0); held != m_pending.end() && !held->second.empty() && held->second.front().seg.held &&
++			                                        Shadow::Instance().HostBehindStream()) {
++				Shadow::Instance().EndOpenStream(true);
++			}
+ 			// A streamed DCB's chain must end even when the last pump added nothing: the CP waits for it. A chain kept
+ 			// open on a REWIND (KYTY_NATIVE_GPU_REWIND_STREAM) gets no empty chunk on every look at the REWIND.
+ 			if (Shadow::Instance().StreamActive() && (round_work || Shadow::Instance().StreamFinalPending() || !m_rewind_rest)) {
+@@ -10698,6 +10724,10 @@ void ShadowRewindSet(const uint32_t* cmd) {
+ 	}
+ }
+ 
++void ShadowNoteHostSubmit() {
++	g_host_submits.fetch_add(1, std::memory_order_release);
++}
++
+ void ShadowNoteDcbSubmit() {
+ 	Shadow::Instance().NoteGuestDcb();
+ }
+diff --git a/src/graphics/native_gpu/nativeShadow.h b/src/graphics/native_gpu/nativeShadow.h
+index 024b9964..fa171908 100644
+--- a/src/graphics/native_gpu/nativeShadow.h
++++ b/src/graphics/native_gpu/nativeShadow.h
+@@ -164,6 +164,10 @@ void ShadowFlipStats(double present_seconds);
+ // KYTY_NATIVE_GPU_FLIP_TRACE: the title has just submitted a DCB (agc), before the pipeline takes it.
+ void ShadowNoteDcbSubmit();
+ 
++// Kyty has submitted Vulkan work of its own, on the title's graphics ring: a chain of the title's that is open and stands
++// still ends for it. Called after the submission.
++void ShadowNoteHostSubmit();
++
+ // The title's call that sets the REWIND at `cmd` valid (RewindPatchSetRewindState): wakes the pipeline's worker if it waits
+ // for that one (the rest of a graphics buffer behind it), instead of its poll finding it. Nothing otherwise: a title sets
+ // tens of them a frame on the threads that build it.
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index d0ba8755..32f8d7fe 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -1094,6 +1094,7 @@ Swapchain::Status Swapchain::Present() {
+ 	{
+ 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+ 		result = m_window.graphic_ctx.queue.presentKHR(&present);
++		NativeGpu::ShadowNoteHostSubmit(); // the driver's part of a present is a submission of its own
+ 	}
+ 	switch (result) {
+ 		case vk::Result::eSuccess: break;
+-- 
+2.55.0
+

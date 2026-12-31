@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+// The emulator's own windows (drawn by the processor, colours times alpha) over the finished picture.
+#include "pass.glsl"
+layout(set = 0, binding = 4, std430) readonly buffer Src { uint d[]; };
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+	const ivec2 q = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+	if (any(greaterThanEqual(q, rect.zw))) return;
+	const vec4 o = unpackUnorm4x8(d[uint(q.y) * c0.x + uint(q.x)]);
+	if (o.a == 0) return;
+	const vec4 s = imageLoad(oImage, q + rect.xy);
+	Put(q + rect.xy, o.rgb + (size.z != 0u ? s.bgr : s.rgb) * (1 - o.a));
+}

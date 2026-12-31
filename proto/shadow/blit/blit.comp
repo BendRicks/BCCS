@@ -1,0 +1,12 @@
+// Raw texel copy between two images of the same size and texel size (in-batch target -> sampled copy).
+// The descriptors carry everything: UINT format, layout, size and the destination layer. Compiled offline with
+// ps4_aco into ../blit_cs.inc by gen.sh; compute table slots 0 (source) and 1 (destination).
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform readonly uimage2DArray src;
+layout(set = 0, binding = 1) uniform writeonly uimage2DArray dst;
+void main() {
+	const ivec3 p = ivec3(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy, 0);
+	imageStore(dst, p, imageLoad(src, p));
+}

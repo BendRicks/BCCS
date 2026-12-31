@@ -1,0 +1,33 @@
+// Clears a depth picture where it is not clear yet. Our own HTILE (P4gDepthTarget.hz_off, a word per 8x8 pixels, as in
+// hwhtile.comp) still says exactly the clear value for every tile that nothing was drawn to since the last clear. One group
+// per 64 KB block of the picture: if all its words say so, the block is left alone. Table slots: 0 the words, 1 the
+// picture as bytes, 2 parameters.
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Hz { uint d[]; } hz;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uvec4 d[]; } dst;
+layout(set = 0, binding = 2, std430) readonly buffer Par {
+	uint bw, bh;     // tiles in a block, across and down
+	uint pitch, hzp; // blocks in a row of the picture; 1024-pixel pieces in a row of the words
+	uint word, clr;  // what a clear tile says; four bytes of the clear value
+} p;
+shared uint touched;
+uint B(uint v, uint n) { return v >> n & 1u; }
+void main() {
+	if (gl_LocalInvocationIndex == 0u) touched = 0u;
+	barrier();
+	const uint n = p.bw * p.bh / 64u;
+	uint diff = 0u;
+	for (uint k = 0u; k < n; k++) {
+		const uint i = gl_LocalInvocationIndex * n + k;
+		const uvec2 t = gl_WorkGroupID.xy * uvec2(p.bw, p.bh) + uvec2(i % p.bw, i / p.bw);
+		const uint o = B(t.x, 0) | B(t.y, 1) << 1 | B(t.x, 3) << 2 | B(t.y, 3) << 3 | B(t.x, 4) << 4 | B(t.y, 4) << 5 | B(t.x ^ t.y, 0) << 6 |
+		               B(t.x ^ t.y, 1) << 7 | (B(t.x, 3) ^ B(t.y, 2)) << 8 | (B(t.x, 2) ^ B(t.y, 3)) << 9 | B(t.x, 5) << 10 | B(t.y, 5) << 11 | B(t.x, 6) << 12;
+		diff |= hz.d[((t.y >> 6) * p.hzp + (t.x >> 7)) * 8192u + o] ^ p.word;
+	}
+	if (diff != 0u) atomicOr(touched, 1u);
+	barrier();
+	if (touched == 0u) return;
+	const uint at = (gl_WorkGroupID.y * p.pitch + gl_WorkGroupID.x) * 4096u + gl_LocalInvocationIndex;
+	for (uint k = 0u; k < 4096u; k += 64u) dst.d[at + k] = uvec4(p.clr);
+}

@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+// A picture of any size into its rectangle, black around it.
+#include "pass.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+	const ivec2 p = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy), q = p - rect.xy;
+	if (any(greaterThanEqual(uvec2(p), size.xy))) return;
+	vec3 c = vec3(0);
+	if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, rect.zw))) c = textureLod(sam, min((vec2(q) + 0.5) / vec2(rect.zw) * uv.xy, uv.zw), 0).rgb;
+	Put(p, c);
+}

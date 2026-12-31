@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:28:34 +0100
+Subject: [PATCH 08/11] kernel: adaptive mutexes spin before they sleep, and
+ priority inheritance hands over only with priorities
+
+libthr spins for a mutex of the adaptive type before it sleeps; ours looked at it 100 times for every type. The lock of
+the waiters' queue is looked at again before a thread sleeps for it. A mutex with priority inheritance was handed to its
+first waiter whenever the threads had the PS5's CPU layout, real-time priorities or not; without them there is no boost
+to follow the owner.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/kernel/guestMutex.h | 38 ++++++++++++++++++++++++++++++--------
+ src/kernel/pthread.cpp  | 14 +++++++++++---
+ 2 files changed, 41 insertions(+), 11 deletions(-)
+
+diff --git a/src/kernel/guestMutex.h b/src/kernel/guestMutex.h
+index 9137d34c..d721d1c0 100644
+--- a/src/kernel/guestMutex.h
++++ b/src/kernel/guestMutex.h
+@@ -24,7 +24,8 @@ namespace Libs::LibKernel {
+ template <typename Owner>
+ class GuestMutexLock {
+ public:
+-	static constexpr int64_t FAIR_MICROS = 1000;
++	static constexpr int64_t  FAIR_MICROS     = 1000;
++	static constexpr uint32_t ADAPTIVE_SPINS = 2000; // some 35 us on the BC-250
+ 
+ 	GuestMutexLock()                                 = default;
+ 	GuestMutexLock(const GuestMutexLock&)            = delete;
+@@ -40,9 +41,12 @@ public:
+ 		return true;
+ 	}
+ 
+-	// Not held by `self`. False when `micros` passed first; nullptr: without limit.
+-	[[nodiscard]] bool Lock(Owner self, const uint32_t* micros) {
+-		if (Spin(0)) {
++	// Not held by `self`. False when `micros` passed first; nullptr: without limit. `adaptive`: the title asked for a mutex
++	// whose waiters spin before they sleep (libthr does so for this type alone). One that thirteen threads take 6000 times
++	// a frame for 0.3 us each had them sleep 400 times a frame for 30 us and more.
++	[[nodiscard]] bool Lock(Owner self, const uint32_t* micros, bool adaptive = false) {
++		const uint32_t spins = adaptive ? std::max(Spins(), ADAPTIVE_SPINS) : Spins();
++		if (Spin(0, spins)) {
+ 			m_owner.store(self, std::memory_order_relaxed);
+ 			return true;
+ 		}
+@@ -80,7 +84,7 @@ public:
+ 				return true; // the owner is set
+ 			}
+ 			woken = WOKEN;
+-			if (Spin(WOKEN)) {
++			if (Spin(WOKEN, spins)) {
+ 				m_owner.store(self, std::memory_order_relaxed);
+ 				return true;
+ 			}
+@@ -136,6 +140,24 @@ private:
+ 	static constexpr uint32_t QUEUED = 2; // the queue has a waiter; set and cleared under m_mutex
+ 	static constexpr uint32_t WOKEN  = 4; // a waiter was woken and has not asked again yet: unlocks wake no other
+ 
++	// The queue's lock is held for a few instructions: a thread that finds it taken looks again before it sleeps.
++	class QueueLock {
++	public:
++		void lock() {
++			for (int i = 0; i < 200; i++) {
++				if (m_lock.try_lock()) {
++					return;
++				}
++				WaitSlot::Pause();
++			}
++			m_lock.lock();
++		}
++		void unlock() { m_lock.unlock(); }
++
++	private:
++		std::mutex m_lock;
++	};
++
+ 	struct Waiter {
+ 		Owner                                 owner {};
+ 		std::chrono::steady_clock::time_point since;
+@@ -156,8 +178,8 @@ private:
+ 		return false;
+ 	}
+ 
+-	bool Spin(uint32_t clear) {
+-		for (uint32_t i = Spins();; i--) {
++	bool Spin(uint32_t clear, uint32_t spins) {
++		for (uint32_t i = spins;; i--) {
+ 			if (Take(clear)) {
+ 				return true;
+ 			}
+@@ -245,7 +267,7 @@ private:
+ 
+ 	std::atomic<uint32_t> m_state {0};
+ 	std::atomic<Owner>    m_owner {};
+-	std::mutex            m_mutex; // the queue
++	QueueLock             m_mutex; // the queue
+ 	Waiter*               m_first = nullptr;
+ 	Waiter*               m_last  = nullptr;
+ };
+diff --git a/src/kernel/pthread.cpp b/src/kernel/pthread.cpp
+index 4b43fbae..aea536c0 100644
+--- a/src/kernel/pthread.cpp
++++ b/src/kernel/pthread.cpp
+@@ -1491,6 +1491,11 @@ static bool GuestRtOn() {
+ 	return on;
+ }
+ 
++// Real-time priorities, not only the CPUs kept apart (KYTY_THREAD_LAYOUT, the default).
++static bool GuestRtPriorities() {
++	return GuestRtOn() && g_guest_rt.priorities;
++}
++
+ static void GuestRtApply(Pthread thread) {
+ 	if (!g_guest_rt.priorities) {
+ 		return; // KYTY_THREAD_LAYOUT alone: the CPUs, not the priorities
+@@ -1550,7 +1555,7 @@ static void GuestRtPriorityChanged(Pthread thread) {
+ 
+ // The owner of a mutex with inheritance runs at its most important waiter's priority until it lets go.
+ static void GuestRtBoost(Pthread owner, int priority) {
+-	if (!GuestRtOn()) {
++	if (!GuestRtPriorities()) {
+ 		return;
+ 	}
+ 	std::lock_guard lock(g_guest_rt.m);
+@@ -1577,6 +1582,9 @@ static void GuestRtEndBoost(Pthread thread) {
+ static bool GuestRtOn() {
+ 	return false;
+ }
++static bool GuestRtPriorities() {
++	return false;
++}
+ static void GuestRtRegister(Pthread /*thread*/) {}
+ static void GuestRtUnregister(Pthread /*thread*/) {}
+ static void GuestRtPriorityChanged(Pthread /*thread*/) {}
+@@ -1746,7 +1754,7 @@ static bool MutexFifo(int pprotocol) {
+ 		const char* v = std::getenv("KYTY_MUTEX_FIFO");
+ 		return v != nullptr && v[0] == '1';
+ 	}();
+-	return on || (pprotocol == PTHREAD_PRIO_INHERIT && GuestRtOn());
++	return on || (pprotocol == PTHREAD_PRIO_INHERIT && GuestRtPriorities());
+ }
+ 
+ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_us) {
+@@ -1770,7 +1778,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
+ 			// Guest mutex waits are not cancellation points.
+ 			int previous_cancel_state = 0;
+ 			pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previous_cancel_state);
+-			const bool locked = mutex->lock.Lock(self, timeout_us);
++			const bool locked = mutex->lock.Lock(self, timeout_us, mutex->type == KERNEL_PTHREAD_MUTEX_ADAPTIVE);
+ 			pthread_setcancelstate(previous_cancel_state, nullptr);
+ 			if (!locked) {
+ 				return ETIMEDOUT;
+-- 
+2.55.0
+

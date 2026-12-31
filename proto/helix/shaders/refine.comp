@@ -1,0 +1,74 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Which pixels of a block follow the shift search.comp found for it, or one of the blocks next to it, and which the camera?
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D tNow;
+layout(set = 0, binding = 1) uniform texture2D tLast;
+layout(set = 0, binding = 2, rg16f) uniform image2D uMotion;
+layout(set = 0, binding = 3) uniform texture2D tBlocks;
+layout(set = 0, binding = 4) uniform sampler sLinear;
+layout(push_constant) uniform P {
+	uvec2 size;
+	vec2  jitter;
+	float known;
+};
+const float kNone = 30000, kLost = 31008, kFlat = 32000; // as in search.comp
+vec2 inv;
+shared vec2 s_block[25]; // this block and two around it on each side
+shared uint s_lost, s_seen;
+float g_now[5];
+const vec2 kAt[5] = {vec2(0, 0), vec2(-2, 0), vec2(2, 0), vec2(0, -2), vec2(0, 2)};
+float Cost(vec2 at, vec2 mv) {
+	float sum = 0;
+	for (int i = 0; i < 5; i++) sum += abs(g_now[i] - textureLod(sampler2D(tLast, sLinear), (at + mv + jitter + kAt[i]) * inv, 0).r);
+	return sum;
+}
+// The shift of a block, if at least two of those around it move alike.
+vec2 Block(ivec2 d) {
+	const ivec2 at = d + 2;
+	const vec2 v = s_block[at.y * 5 + at.x];
+	if (v.x >= kNone) return v;
+	int same = 0;
+	for (int y = max(at.y - 1, 0); y <= min(at.y + 1, 4); y++)
+		for (int x = max(at.x - 1, 0); x <= min(at.x + 1, 4); x++) same += int(distance(s_block[y * 5 + x], v) < 1.5 + 0.08 * length(v));
+	return same >= 3 ? v : vec2(kNone);
+}
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy), blocks = ivec2((size + 7) / 8) - 1;
+	const int   id = int(gl_LocalInvocationIndex);
+	if (known == 0) return;
+	if (id < 25) s_block[id] = texelFetch(tBlocks, clamp(ivec2(gl_WorkGroupID.xy) + ivec2(id % 5, id / 5) - 2, ivec2(0), blocks), 0).rg;
+	barrier();
+	// Another scene altogether, whatever its camera says (a film cuts to a place nearby)? 256 blocks all over the picture are asked.
+	// Then every pixel comes from outside the last picture: the upscaler has nothing to go by, and nothing of the old one stays.
+	uint lost = 0, seen = 0;
+	for (int i = 0; i < 4; i++) {
+		const vec2 b = texelFetch(tBlocks, ivec2((vec2((id & 7) * 2 + (i & 1), (id >> 3) * 2 + (i >> 1)) + 0.5) / 16 * vec2(blocks + 1)), 0).rg;
+		lost += uint(b.x == kNone && b.y == kLost), seen += uint(b.x < kNone || b.y < kFlat);
+	}
+	if (id == 0) s_lost = s_seen = 0;
+	barrier();
+	atomicAdd(s_lost, lost), atomicAdd(s_seen, seen);
+	barrier();
+	if (any(greaterThanEqual(p, ivec2(size)))) return;
+	if (s_lost >= 8 && s_lost * 2 > s_seen) {
+		imageStore(uMotion, p, vec4(vec2(size) * 4, 0, 0));
+		return;
+	}
+	const ivec2 way = ivec2((p.x & 7) < 4 ? -1 : 1, (p.y & 7) < 4 ? -1 : 1);
+	vec2 c[4];
+	c[0] = Block(ivec2(0)), c[1] = Block(ivec2(way.x, 0)), c[2] = Block(ivec2(0, way.y)), c[3] = Block(way);
+	if (min(min(c[0].x, c[1].x), min(c[2].x, c[3].x)) >= kNone) return;
+	inv = 1 / vec2(size);
+	const vec2 at = vec2(p) + 0.5;
+	for (int i = 0; i < 5; i++) g_now[i] = textureLod(sampler2D(tNow, sLinear), (at + kAt[i]) * inv, 0).r;
+	const float camera = Cost(at, imageLoad(uMotion, p).rg);
+	float best = camera * (c[0].x < kNone ? 1 : 0.7) - 0.01;
+	vec2  mv = vec2(kNone);
+	for (int i = 0; i < 4; i++) {
+		if (c[i].x >= kNone) continue;
+		const float e = Cost(at, c[i]);
+		if (e < best) best = e, mv = c[i];
+	}
+	if (mv.x < kNone) imageStore(uMotion, p, vec4(mv, 0, 0));
+}

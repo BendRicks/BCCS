@@ -1,0 +1,11 @@
+{
+  "name": "BCCS",
+  "author": "BCPS, with KytyPS5-Native by superkeka",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["emulator", "root"],
+    "description": "BC-250 Console Station: PS5 games (KytyPS5-Native) and PS4 games (BCPS) in the Steam library.",
+    "image": ""
+  }
+}

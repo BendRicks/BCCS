@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// The made picture where something stands still on the screen (still.comp): that itself is taken as it is, and what the camera's turn would
+// bring out of it to other places (shreds of letters beside the words) comes from the one of the two pictures where nothing lies over it.
+// Where both are covered (between two words) this picture's own neighbourhood is nearer to the truth than a letter.
+// The edge a turn uncovers is only in one of the two as well; the DLL finds nothing there and fills it with blocks.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D tNow;
+layout(set = 0, binding = 1) uniform texture2D tLast;
+layout(set = 0, binding = 2) uniform texture2D tDepth;
+layout(set = 0, binding = 3) uniform texture2D tStill;
+layout(set = 0, binding = 4, rgba8) uniform image2D uMade;
+layout(set = 0, binding = 5) uniform sampler sLinear;
+layout(set = 0, binding = 6) uniform texture2D tMotion; // of the scene, in its pixels: to where it was
+layout(push_constant) uniform P {
+	vec4  row0, row1, row3;
+	vec4  scale;
+	vec4  rect;
+	uvec2 size;
+	uvec2 picture; // of the whole picture
+};
+float Still(vec2 s) { return clamp(textureLod(sampler2D(tStill, sLinear), s, 0).r * 2.5 - 0.75, 0, 1); }
+float Inside(vec2 s) { return all(greaterThan(s, vec2(0))) && all(lessThan(s, vec2(1))) ? 1 : 0; }
+void main() {
+	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	const vec2  uv = (vec2(p) + 0.5) / vec2(picture), s = (uv - rect.xy) / rect.zw;
+	if (Inside(s) == 0) return;
+	const vec4  q = vec4(s.x * 2 - 1, 1 - s.y * 2, texelFetch(tDepth, ivec2(s * vec2(size)), 0).r * scale.x + scale.y, 1);
+	const vec2  half_way = (vec2(dot(row0, q), dot(row1, q)) / max(dot(row3, q), 1e-4) - q.xy) * vec2(0.25, -0.25);
+	const vec2  a = s + half_way, b = s - half_way; // where it was in the last picture, and is in this one
+	const float here = Still(s), over_a = Still(a), over_b = Still(b);
+	const vec2  m = texelFetch(tMotion, ivec2(s * vec2(size)), 0).rg * 0.5, ma = s + m / vec2(size), mb = s - m / vec2(size);
+	const vec2  out_a = max(max(-ma, ma - 1), 0) * vec2(size), out_b = max(max(-mb, mb - 1), 0) * vec2(size); // pixels beyond the edge
+	const float edge = clamp(max(max(out_a.x, out_a.y), max(out_b.x, out_b.y)) * 0.25, 0, 1);
+	if (max(here, max(over_a, over_b)) < 0.1 && edge == 0) return;
+	vec3        made = imageLoad(uMade, p).rgb;
+	if (edge > 0 && Inside(ma) + Inside(mb) == 1) made += ((Inside(ma) == 1 ? textureLod(sampler2D(tLast, sLinear), rect.xy + ma * rect.zw, 0).rgb : textureLod(sampler2D(tNow, sLinear), rect.xy + mb * rect.zw, 0).rgb) - made) * edge;
+	const float wa = Inside(a) * (1 - over_a), wb = Inside(b) * (1 - over_b);
+	vec3 c = made;
+	if (max(over_a, over_b) >= 0.1) c = wa + wb < 0.05 ? texelFetch(tNow, p, 0).rgb : (textureLod(sampler2D(tLast, sLinear), rect.xy + a * rect.zw, 0).rgb * wa + textureLod(sampler2D(tNow, sLinear), rect.xy + b * rect.zw, 0).rgb * wb) / (wa + wb);
+	c += (texelFetch(tNow, p, 0).rgb - c) * smoothstep(0.25, 0.75, here);
+	imageStore(uMade, p, vec4(c, 1));
+}

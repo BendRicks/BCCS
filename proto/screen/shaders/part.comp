@@ -1,0 +1,11 @@
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+// The rectangle of a picture into the same place of another.
+#include "pass.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+	const ivec2 q = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
+	if (any(greaterThanEqual(q, rect.zw))) return;
+	Put(q + rect.xy, texelFetch(sam, q + rect.xy, 0).rgb);
+}

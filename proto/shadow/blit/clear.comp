@@ -1,0 +1,7 @@
+// Fills a buffer with one 16-byte pattern (target clears inside the draw batch). Compute table slot 0: the range,
+// slot 1: the pattern. Compiled offline with ps4_aco into ../blit_cs.inc by gen.sh.
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Dst { uvec4 d[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Src { uvec4 s; };
+void main() { d[gl_GlobalInvocationID.x] = s; }

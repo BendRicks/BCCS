@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:45:29 +0100
+Subject: [PATCH 06/11] Native GPU: the gfx ring waits for compute labels on
+ the GPU, not on the CPU
+
+A buffer run from guest memory (the direct path) told the label oracle of its GPU writes without their values. A graphics
+wait for a label a compute queue was about to write was then held on the CPU until the write had landed: about eight
+times a frame in The Last of Us Part II, 10-14 ms a frame, while the CP idled between the pieces. The scan now passes the
+values it reads in the packets (not in a COND_EXEC's range, not predicated).
+
+Also: a semaphore's signal lets a held wait go to the GPU, as the plans of later buffers have it, and the label of a held
+piece is looked at every 100 us, not 2 ms.
+
+Within one run, switched every 4 s: 49.8 -> 58.0 fps, frames over 25 ms 29 % -> 10 %, DCB latency 17.3 -> 12.1 ms.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/native_gpu/nativePm4.cpp       | 16 ++++++++--
+ src/graphics/native_gpu/nativePm4.h         |  2 ++
+ src/graphics/native_gpu/nativeSafeForms.cpp |  6 +++-
+ src/graphics/native_gpu/nativeSafeForms.h   |  4 +++
+ src/graphics/native_gpu/nativeShadow.cpp    | 35 +++++++++++++++++++--
+ tests/NativeGpuPm4ForwarderTests.cpp        | 23 ++++++++++++++
+ 6 files changed, 79 insertions(+), 7 deletions(-)
+
+diff --git a/src/graphics/native_gpu/nativePm4.cpp b/src/graphics/native_gpu/nativePm4.cpp
+index a29deb55..a31447ce 100644
+--- a/src/graphics/native_gpu/nativePm4.cpp
++++ b/src/graphics/native_gpu/nativePm4.cpp
+@@ -5267,9 +5267,19 @@ Pm4ForwardResult Pm4Forwarder::Forward(std::span<const uint32_t> dcb) {
+ 					}
+ 					note_gpu_written(w.lo, w.hi);
+ 					if (bytes <= 8u || w.block) {
+-						LabelWrite write {w.lo, 0, false, true, bytes == 8u};
+-						write.span_dw = w.block ? static_cast<uint32_t>(bytes / 4u) : 0u;
+-						note_write(write);
++						// With the value where the packet holds it: another ring's wait for it can go to the GPU while the write is on
++						// its way (LabelWrite::Covers), where one for an unknown value is held on the CPU until it has landed. The two
++						// halves of a 64-bit label are one write, or a 64-bit wait finds half of what it reads.
++						LabelWrite write {w.lo, w.value, w.known, true, bytes == 8u};
++						write.span_dw   = w.block ? static_cast<uint32_t>(bytes / 4u) : 0u;
++						const auto half = [&w](const DirectWrite& o) { return o.va == w.va && o.known && w.known && o.hi - o.lo == 4u && w.hi - w.lo == 4u; };
++						if (const auto next = std::next(it); next != dwrites.end() && half(*next) && next->lo == w.hi && (w.lo & 7u) == 0) {
++							write.value |= next->value << 32u;
++							write.wide = true;
++							note_write(write);
++						} else if (it == dwrites.begin() || !half(*std::prev(it)) || std::prev(it)->hi != w.lo || (w.lo & 7u) == 0) {
++							note_write(write);
++						} // else the high half, in the write before
+ 						TrackerPoint wake;
+ 						wake.kind = TrackerPoint::Kind::Wake;
+ 						wake.addr = w.lo;
+diff --git a/src/graphics/native_gpu/nativePm4.h b/src/graphics/native_gpu/nativePm4.h
+index 0b4d51c5..016a9876 100644
+--- a/src/graphics/native_gpu/nativePm4.h
++++ b/src/graphics/native_gpu/nativePm4.h
+@@ -954,6 +954,8 @@ struct DirectWrite {
+ 	uint64_t hi    = 0;
+ 	uint64_t va    = 0;
+ 	bool     block = false;
++	bool     known = false; // `value` is what it leaves there
++	uint64_t value = 0;
+ };
+ // Why a buffer cannot run from its spans (Pm4ForwardResult::direct_refused): the title stops.
+ enum class DirectRefusal : uint8_t {
+diff --git a/src/graphics/native_gpu/nativeSafeForms.cpp b/src/graphics/native_gpu/nativeSafeForms.cpp
+index 13e38aaa..0589fe9d 100644
+--- a/src/graphics/native_gpu/nativeSafeForms.cpp
++++ b/src/graphics/native_gpu/nativeSafeForms.cpp
+@@ -515,7 +515,9 @@ private:
+ 		if (bytes == 0) {
+ 			return;
+ 		}
+-		m_res.gpu_writes.push_back({lo, lo + bytes, m_packet_va, data != 0});
++		const bool label = known && (bytes == 4u || bytes == 8u) && (lo & 3u) == 0 && !m_cond_active && (m_packet_header & 1u) == 0;
++		m_res.gpu_writes.push_back({lo, lo + bytes, m_packet_va, data != 0, label,
++		                            !label ? 0u : bytes == 8u ? value | (static_cast<uint64_t>(value) << 32u) : value});
+ 		const auto idx = static_cast<uint32_t>(m_cells.size());
+ 		m_cells.push_back({lo, lo + bytes, known, value, data});
+ 		// Latest's index: a write of one or two whole dwords by its dwords, a longer one by its pages, and the longest
+@@ -1015,6 +1017,7 @@ private:
+ 		const uint64_t va = f.va + 4ull * p;
+ 		m_packet_va       = va;
+ 		const uint32_t h  = f.w[p];
++		m_packet_header   = h;
+ 		const uint32_t type = h >> 30u;
+ 		if (type == 2u) { // filler
+ 			PlanAsIs(va, 1);
+@@ -2288,6 +2291,7 @@ private:
+ 	bool                         m_gated       = false; // a gate in the plan (Cut)
+ 	bool                         m_edge        = false; // the last step entered or left an IB or a chain (Go)
+ 	uint64_t                     m_packet_va   = 0; // the packet being walked (GpuWrite::va)
++	uint32_t                     m_packet_header = 0; // its header
+ 	// The plan.
+ 	Plan*                        m_plan        = nullptr;
+ 	bool                         m_plan_done   = false;
+diff --git a/src/graphics/native_gpu/nativeSafeForms.h b/src/graphics/native_gpu/nativeSafeForms.h
+index 02bf3feb..8d0d205d 100644
+--- a/src/graphics/native_gpu/nativeSafeForms.h
++++ b/src/graphics/native_gpu/nativeSafeForms.h
+@@ -169,6 +169,10 @@ struct GpuWrite {
+ 	uint64_t lo, hi;
+ 	uint64_t va    = 0;
+ 	bool     block = false; // a WRITE_DATA of more than two dwords: one write, however long (titles build their data with it)
++	// One or two dwords the packet itself holds, which it writes whenever the CP reaches it (not in a COND_EXEC's range, not
++	// predicated): `value` is what a wait reads there once it has landed.
++	bool     known = false;
++	uint64_t value = 0;
+ };
+ 
+ // ---- The plan of a graphics buffer run from guest memory ----
+diff --git a/src/graphics/native_gpu/nativeShadow.cpp b/src/graphics/native_gpu/nativeShadow.cpp
+index ad20ae8d..93d0f2ad 100644
+--- a/src/graphics/native_gpu/nativeShadow.cpp
++++ b/src/graphics/native_gpu/nativeShadow.cpp
+@@ -929,6 +929,13 @@ bool EnvIs(const char* name, const char* value) {
+ 	return v != nullptr && std::strcmp(v, value) == 0;
+ }
+ 
++// The label values the scan of a direct buffer read in its packets go to the label oracle (DirectWrite::known).
++// KYTY_NATIVE_GPU_DIRECT_LABELS=0: every GPU write of such a buffer is one of unknown value, as before.
++static bool DirectLabelValues() {
++	static const bool on = !EnvIs("KYTY_NATIVE_GPU_DIRECT_LABELS", "0");
++	return on;
++}
++
+ // KYTY_NATIVE_GPU_ACB_IRQ=0, read once: it is asked per compute submission.
+ static bool AcbIrqOff() {
+ 	static const bool off = EnvIs("KYTY_NATIVE_GPU_ACB_IRQ", "0");
+@@ -7036,7 +7043,7 @@ private:
+ 		std::vector<DirectWrite> writes;
+ 		writes.reserve(scan.gpu_writes.size());
+ 		for (const SafeForms::GpuWrite& gw: scan.gpu_writes) {
+-			writes.push_back({gw.lo, gw.hi, gw.va, gw.block});
++			writes.push_back({gw.lo, gw.hi, gw.va, gw.block, gw.known && DirectLabelValues(), gw.value});
+ 			if (gw.hi - gw.lo <= 8u && m_gpu_words.size() < kGpuWordsMax) {
+ 				for (uint64_t a = gw.lo & ~3ull; a < gw.hi; a += 4) {
+ 					m_gpu_words.insert(a);
+@@ -7156,7 +7163,7 @@ private:
+ 		std::vector<DirectWrite> writes;
+ 		writes.reserve(scan.gpu_writes.size());
+ 		for (const SafeForms::GpuWrite& w: scan.gpu_writes) {
+-			writes.push_back({w.lo, w.hi, w.va, w.block});
++			writes.push_back({w.lo, w.hi, w.va, w.block, w.known && DirectLabelValues(), w.value});
+ 		}
+ 		tr.SetDirectSpans(std::move(m_passthrough.spans), std::move(writes), std::move(m_passthrough.waits), std::move(m_passthrough.regs));
+ 		m_passthrough_scan_ms += (NowSecShadow() - t0) * 1e3;
+@@ -9037,7 +9044,7 @@ private:
+ 						return v != nullptr && v[0] != '\0' ? std::max(20l, std::strtol(v, nullptr, 10)) : 2000l;
+ 					}());
+ 					const bool open = m_rewind_rest && m_rewind_rest->continues;
+-					m_cv.wait_for(lock, open ? std::chrono::microseconds(100) : m_rewind_rest ? poll : std::chrono::microseconds(2000),
++					m_cv.wait_for(lock, open ? std::chrono::microseconds(100) : m_rewind_rest ? poll : HoldPoll(),
+ 					              [this] { return !m_jobs.empty() || m_wake; });
+ 					if (open && Shadow::Instance().StreamCloseWanted(0.5)) {
+ 						// KeepResident waits for an idle GPU, or the title takes long: the CP stops waiting on our trampoline.
+@@ -9506,6 +9513,22 @@ private:
+ 		m_flip_ahead.clear();
+ 	}
+ 
++	// KYTY_NATIVE_GPU_HOLD_SIGNALS=1: held pieces wait on the CPU for a semaphore's signal, as before.
++	static bool HoldSignalsOnGpu() {
++		static const bool on = !EnvIs("KYTY_NATIVE_GPU_HOLD_SIGNALS", "1");
++		return on;
++	}
++
++	// How often the label of a held piece is looked at when nothing wakes the worker: a label the title's CPU writes only
++	// shows up in memory, and the gfx ring stands still until then. KYTY_NATIVE_GPU_HOLD_POLL_US (2000 before).
++	static std::chrono::microseconds HoldPoll() {
++		static const auto poll = std::chrono::microseconds([] {
++			const char* v = std::getenv("KYTY_NATIVE_GPU_HOLD_POLL_US");
++			return v != nullptr && v[0] != '\0' ? std::max(20l, std::strtol(v, nullptr, 10)) : 100l;
++		}());
++		return poll;
++	}
++
+ 	Release Ready(uint32_t queue, const Piece& p) {
+ 		if (!p.seg.held) {
+ 			return Release::Plain;
+@@ -9526,6 +9549,12 @@ private:
+ 			cover = w->write.Covers(wait.addr, wait.wide, &v, wait.mask);
+ 			if (cover == 1) {
+ 				satisfies = wait.Met(v);
++			} else if (w->write.SignalMeets(wait) && HoldSignalsOnGpu()) {
++				// A semaphore's signal: the count is not known here, but the wait is met once it lands, as the plans of
++				// buffers forwarded after the signal have it (LabelOracle). Held for the tracker to see it land, the gfx
++				// ring ran dry at every semaphore the graphics queue waits for.
++				cover     = 1;
++				satisfies = true;
+ 			}
+ 			gpu        = w->write.gpu;
+ 			same       = w->slot == slot;
+diff --git a/tests/NativeGpuPm4ForwarderTests.cpp b/tests/NativeGpuPm4ForwarderTests.cpp
+index d026aa8f..d9627d3c 100644
+--- a/tests/NativeGpuPm4ForwarderTests.cpp
++++ b/tests/NativeGpuPm4ForwarderTests.cpp
+@@ -7085,6 +7085,29 @@ void TestPassthroughSpans() {
+ 		auto again = t.Forward(stream);
+ 		Check(again.ok && again.stats.passthrough_spans == 0, "passthrough: SetDirectSpans is for one buffer");
+ 	}
++	{
++		// A write whose value the scan read in its packet is a label write of that value; the two halves of a 64-bit label are
++		// one write. One without a value stays unknown.
++		const std::vector<DirectWrite> known = {{kLabel, kLabel + 4u, kVa + 4ull * write_dw, false, true, 1u},
++		                                        {0x202000600ull, 0x202000604ull, kVa + 4ull * cut, false, true, 0x11u},
++		                                        {0x202000604ull, 0x202000608ull, kVa + 4ull * cut, false, true, 0x22u},
++		                                        {0x202000700ull, 0x202000704ull, kVa + 4ull * cut}};
++		Pm4Forwarder t;
++		TestOracle    o;
++		session(t, o);
++		t.SetDirectSpans(spans, known, waits, regs);
++		const auto r = t.Forward(stream);
++		int        label = 0, pair = 0, half = 0, unknown = 0;
++		for (const auto& seg: r.segments) {
++			for (const auto& w: seg.writes) {
++				label += w.addr == kLabel && w.known && !w.wide && w.value == 1u ? 1 : 0;
++				pair += w.addr == 0x202000600ull && w.known && w.wide && w.value == 0x2200000011ull ? 1 : 0;
++				half += w.addr == 0x202000604ull ? 1 : 0;
++				unknown += w.addr == 0x202000700ull && !w.known ? 1 : 0;
++			}
++		}
++		Check(r.ok && label == 1 && pair == 1 && half == 0 && unknown == 1, "passthrough: a direct write's value reaches the label oracle");
++	}
+ 	{
+ 		// Writes in another order than the packets, one of them a block: each span takes its own, the block is one write
+ 		// with one wake at its first dword, a longer write that is no WRITE_DATA has none.
+-- 
+2.55.0
+

@@ -1,0 +1,853 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:42:19 +0100
+Subject: [PATCH 13/13] The touch pad by View is one code with the PS4 layer; the
+ screen says without a lock whether it still reads a picture
+
+A swipe by View and the right stick now takes its time: the finger goes the way in steps, not in one jump, and a turning
+stick is not taken by a tap of View. The screen's sources are those of the PS4 layer of the same release.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../presentation/screen/bcps_screen.c         | 223 ++++++++++++++++--
+ .../presentation/screen/bcps_screen.h         |   3 +
+ .../presentation/window/hostInput.cpp         | 144 ++---------
+ .../presentation/window/stickTouchPad.h       | 185 +++++++++++++++
+ tests/HostInputTests.cpp                      |  24 +-
+ 5 files changed, 437 insertions(+), 142 deletions(-)
+ create mode 100644 src/graphics/presentation/window/stickTouchPad.h
+
+diff --git a/src/graphics/presentation/screen/bcps_screen.c b/src/graphics/presentation/screen/bcps_screen.c
+index da3e711a..010ce13c 100644
+--- a/src/graphics/presentation/screen/bcps_screen.c
++++ b/src/graphics/presentation/screen/bcps_screen.c
+@@ -12,8 +12,11 @@
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <glob.h>
++#include <spawn.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <xcb/dri3.h>
+@@ -62,6 +65,9 @@ static struct {
+ 	uint64_t          msc, aim;  // Xwayland's count when it last showed a picture, and the count the last one was sent for. It counts what is shown, not the
+ 	// screen's beats: with 30 pictures a second it goes up 30 times
+ 	double            beat;      // of the screen, ms
++	double            at;        // when a picture was last shown
++	double            late;      // share of the pictures that came a beat late, running over some seconds
++	uint32_t          gap[5], look[5], skipped; // (LOOK: the same since the clock was last thought about) beats between two pictures, 4: more; pictures the next one overtook. Of the last ten seconds
+ 	uint32_t          w, h, sw, pitch; // of the screen's buffers
+ 	uint64_t          modifier, use;
+ 	bool              upscale;
+@@ -92,6 +98,8 @@ static struct {
+ 			bool      on, stop, up;     // UP: the last step was one up, and not yet proved right
+ 			uint32_t  n, busy;          // looks at the GPU, and how many found it at work
+ 			double    from;             // this second began
++			_Atomic double clock;       // the GPU's, of its highest
++			uint32_t  tight;            // seconds in a row without room
+ 			uint32_t  shown, down, calm, wait; // pictures in it; steps below the full height; good seconds in a row, and how many it takes to go up
+ 		} load;
+ 	} hx;
+@@ -136,7 +144,18 @@ static Pic* Find(uint64_t uid) {
+ 		if (s.pic[i].bo.handle && s.pic[i].uid == uid) return &s.pic[i];
+ 	return NULL;
+ }
++// For bcps_screen_has, which must not wait: the lock is held while the GPU makes a picture for the screen, 4 to 7 ms with HelixSR,
++// and the game's command thread asks in every frame. KNOWN: the pictures there are; ASKED: this one is about to be shown.
++static struct { uint64_t known, asked; } g_have[PICS];
++static void Have(const Pic* p, uint64_t uid) { __atomic_store_n(&g_have[p - s.pic].known, uid, __ATOMIC_SEQ_CST); }
++static bool Asked(Pic* p) {
++	const uint64_t a = __atomic_exchange_n(&g_have[p - s.pic].asked, 0, __ATOMIC_SEQ_CST);
++	if (!a || a != p->uid) return false;
++	p->use = s.use;
++	return true;
++}
+ static void DropPic(Pic* p) {
++	Have(p, 0);
+ 	if (!p->bo.handle) return;
+ 	if (!p->pieces) GpuFree(&p->bo);
+ 	else for (const Bo* b = &p->bo; b; b = b->next) (void)GpuMapPart(b, 0, false);
+@@ -146,7 +165,11 @@ static Pic* Place(void) {
+ 	Pic* p = NULL;
+ 	for (int i = 0; i < PICS; i++) { // what the game no longer shows is given back
+ 		Pic* q = &s.pic[i];
+-		if (q->bo.handle && s.use > q->use + 240) DropPic(q);
++		if (q->bo.handle && !Asked(q) && s.use > q->use + 240) {
++			Have(q, 0);
++			if (!Asked(q)) DropPic(q);
++			else Have(q, q->uid);
++		}
+ 		if (!p || !q->bo.handle || (p->bo.handle && q->use < p->use)) p = q;
+ 	}
+ 	DropPic(p);
+@@ -174,6 +197,7 @@ static int ImportPieces(uint64_t uid, const BcpsScreenPiece* piece, int n) {
+ 		if (i) (i > 1 ? &p->more[i - 2] : &p->bo)->next = b;
+ 	}
+ 	p->uid = uid, p->use = s.use;
++	Have(p, uid);
+ 	return 0;
+ }
+ static int Import(uint64_t uid, int fd) {
+@@ -188,6 +212,7 @@ static int Import(uint64_t uid, int fd) {
+ 	const int v = GpuMap(&p->bo);
+ 	if (v) return GpuFree(&p->bo), Say("the game's buffer has no address: %s", strerror(-v));
+ 	p->uid = uid, p->use = s.use;
++	Have(p, uid);
+ 	return 0;
+ }
+ static bool Source(const BcpsScreenPic* p, Img* i) {
+@@ -238,8 +263,30 @@ static void* HxStart(void* u) {
+ 	__atomic_store_n(&s.hx.state, 2, __ATOMIC_RELEASE);
+ 	return NULL;
+ }
+-// The height of HelixSR's picture follows the load: where the GPU cannot give 60 pictures a second, it is made smaller by up to
+-// three steps, down to BCPS_HELIX_LEAST rows (1440; 0: never), and larger again when there is room. Costs nothing to change.
++// The height of HelixSR's picture follows the load: where the GPU has less than an eighth of its time left at 60 pictures a second, at the
++// highest clock it was seen at, or less than a third while pictures come late, it is made smaller by up to three steps, down to
++// BCPS_HELIX_LEAST rows (1440; 0: never): with many late at once all the way, for each second on the way there costs pictures. Larger again,
++// a step at a time, only where a third of the GPU is idle: at three quarters God of War's heavy views already come late, and a height that
++// follows every view goes down in the middle of the next one. Costs nothing to change. A GPU at its limit gives uneven frames long before it gives fewer.
++static double HxClock(void) { // of the highest seen; 1 where nobody tells
++	static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
++	static double most;
++	static char   at[300];
++	pthread_mutex_lock(&one);
++	if (!*at) {
++		glob_t g;
++		snprintf(at, sizeof at, "-");
++		if (!glob("/sys/class/drm/renderD128/device/hwmon/hwmon*/freq1_input", 0, NULL, &g)) snprintf(at, sizeof at, "%s", g.gl_pathv[0]);
++		globfree(&g);
++	}
++	FILE* const f = *at == '/' ? fopen(at, "r") : NULL;
++	double      hz = 0;
++	if (f) { if (fscanf(f, "%lf", &hz) != 1) hz = 0; fclose(f); }
++	if (hz > most) most = hz;
++	const double of = hz > 0 ? hz / most : 1;
++	pthread_mutex_unlock(&one);
++	return of;
++}
+ static void* HxLoad(void* u) {
+ 	(void)u;
+ 	pthread_setname_np(pthread_self(), "BCPS:Load");
+@@ -249,7 +296,7 @@ static void* HxLoad(void* u) {
+ 		q.read_mmr_reg.dword_offset = 0x2004, q.read_mmr_reg.count = 1, q.read_mmr_reg.instance = 0xffffffff; // GRBM_STATUS
+ 		if (GpuIo(DRM_IOCTL_AMDGPU_INFO, &q)) break;
+ 		__atomic_fetch_add(&s.hx.load.busy, (v & 0x47704000) != 0, __ATOMIC_RELAXED); // a shader or raster block at work
+-		__atomic_fetch_add(&s.hx.load.n, 1, __ATOMIC_RELAXED);
++		if (__atomic_fetch_add(&s.hx.load.n, 1, __ATOMIC_RELAXED) % 256 == 200) s.hx.load.clock = HxClock();
+ 		usleep(1000);
+ 	}
+ 	return NULL;
+@@ -260,24 +307,27 @@ static uint32_t HxRows(double now) { // for the next picture; 0: the full height
+ 	if (s.hx.now || !least) return s.hx.now;
+ 	const uint32_t most = s.hx.in.out_h, low = (uint32_t)least < most ? (uint32_t)least : most;
+ 	if (!s.hx.load.on) {
+-		s.hx.load.stop = false, s.hx.load.from = now, s.hx.load.wait = 4;
++		s.hx.load.stop = false, s.hx.load.from = now, s.hx.load.wait = 10, s.hx.load.clock = 1;
+ 		s.hx.load.on = !pthread_create(&s.hx.load.th, NULL, HxLoad, NULL);
+ 	}
+ 	s.hx.load.shown++;
+ 	const double ms = now - s.hx.load.from;
+ 	if (ms >= 1000) {
+ 		const uint32_t n = __atomic_exchange_n(&s.hx.load.n, 0, __ATOMIC_RELAXED), busy = __atomic_exchange_n(&s.hx.load.busy, 0, __ATOMIC_RELAXED), was = s.hx.load.down;
+-		const double   a = ms / s.hx.load.shown, load = n ? (double)busy / n : 0;
++		const double   a = ms / s.hx.load.shown, load = n ? (double)busy / n * s.hx.load.clock : 0, full = a < 16.67 ? load * a / 16.67 : load; // of the time 60 a second leave
+ 		if (n > 100 && ms < 2000) {
+-			if (a > 17.2 && load > 0.92) {
+-				s.hx.load.wait = !s.hx.load.up ? 4 : s.hx.load.wait < 60 ? s.hx.load.wait * 2 : s.hx.load.wait;
+-				s.hx.load.up = false, s.hx.load.calm = 0, s.hx.load.down += s.hx.load.down < 3;
+-			} else if (load < 0.88 || a < 15.8) {
+-				if (++s.hx.load.calm >= 5) s.hx.load.up = false;
++			s.hx.load.tight = full > 0.875 || (full > 0.7 && s.late > 0.02) ? s.hx.load.tight + 1 : 0;
++			const bool many = full > 0.7 && s.late > 0.04;
++			if (s.hx.load.tight >= 2 || (a > 17.2 && full > 0.875) || many) {
++				s.hx.load.tight = 0;
++				s.hx.load.wait = !s.hx.load.up ? 10 : s.hx.load.wait < 80 ? s.hx.load.wait * 2 : s.hx.load.wait;
++				s.hx.load.up = false, s.hx.load.calm = 0, s.hx.load.down = many ? 3 : s.hx.load.down + (s.hx.load.down < 3);
++			} else if (full < 0.68 && s.late < 0.01) {
++				if (++s.hx.load.calm >= 60) s.hx.load.up = false;
+ 				if (s.hx.load.calm >= s.hx.load.wait && s.hx.load.down) s.hx.load.down--, s.hx.load.calm = 0, s.hx.load.up = true;
+ 			} else s.hx.load.calm = 0;
+ 		}
+-		if (was != s.hx.load.down) fprintf(stderr, "[helix] %u rows: %.1f ms a picture, the GPU at work %.0f %%\n", most - (most - low) * s.hx.load.down / 3, a, load * 100);
++		if (was != s.hx.load.down) fprintf(stderr, "[helix] %u rows: %.1f ms a picture, the GPU at work %.0f %%, %.1f %% late\n", most - (most - low) * s.hx.load.down / 3, a, load * 100, s.late * 100);
+ 		s.hx.load.from = now, s.hx.load.shown = 0;
+ 	}
+ 	return s.hx.load.down ? most - (most - low) * s.hx.load.down / 3 : 0;
+@@ -363,6 +413,128 @@ void bcps_screen_helix_rows(uint32_t now) {
+ 	pthread_mutex_unlock(&s.lock);
+ }
+ 
++// ---- the GPU's clock
++// The board's governor (cyan-skillfish-governor) lowers the clock until the GPU is at work for four fifths of the time. A game that waits
++// for the GPU in the middle of its frame then misses beats of the screen with a GPU that looks idle enough. So while pictures come late,
++// the governor is asked to aim lower (it lets every user do that; the highest clock stays what it is), and where that does not help, or
++// is no longer needed, it gets its own aim back. BCPS_CLOCK="LO HI": its own aim (run-ps4.sh reads it, and sets it again when the game
++// is gone); without it nothing is asked.
++#define CLOCK_LO 0.55
++#define CLOCK_HI 0.60
++static struct {
++	bool     said, on, up, trial;
++	double   lo, hi;                   // the governor's own
++	double   from, since, hold;        // of this look; of this state; no trial before
++	double   late, before;             // share of late pictures, running; when the trial began
++	double   wait, stay;               // s to the next trial, s it stays up
++	uint32_t skip, n, bad;             // of the trial
++	pid_t    child;
++} g_clock;
++static void ClockAsk(bool up, double now) {
++	char lo[16], hi[16];
++	snprintf(lo, sizeof lo, "%.2f", up ? CLOCK_LO : g_clock.lo), snprintf(hi, sizeof hi, "%.2f", up ? CLOCK_HI : g_clock.hi);
++	char* const arg[] = {"busctl", "--system", "--timeout=2", "call", "com.cyanskillfish.Governor", "/com/cyanskillfish/Governor", "com.cyanskillfish.Governor.PerformanceMode", "SetLoadTarget", "dd", lo, hi, NULL};
++	char* const env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", NULL};
++	if (g_clock.child > 0) waitpid(g_clock.child, NULL, WNOHANG);
++	if (posix_spawn(&g_clock.child, "/usr/bin/busctl", NULL, NULL, arg, env)) g_clock.on = false, g_clock.child = 0;
++	g_clock.up = up, g_clock.since = now;
++}
++static void ClockLook(double now) {
++	if (!g_clock.said) {
++		const char* const e = getenv("BCPS_CLOCK");
++		g_clock.said = true, g_clock.wait = 30, g_clock.stay = 30, g_clock.from = now;
++		g_clock.on = e && sscanf(e, "%lf %lf", &g_clock.lo, &g_clock.hi) == 2 && g_clock.lo > CLOCK_LO && g_clock.hi > g_clock.lo && g_clock.hi <= 1;
++	}
++	if (now - g_clock.from < 2000) return;
++	uint32_t k[5], usual = 1, n = 0, bad = 0;
++	memcpy(k, s.look, sizeof k), memset(s.look, 0, sizeof s.look), g_clock.from = now;
++	k[1] += k[0];
++	for (uint32_t i = 1; i < 4; i++) n += k[i], usual = k[i] > k[usual] ? i : usual;
++	for (uint32_t i = usual + 1; i < 4; i++) bad += k[i];
++	const bool playing = n >= 40 && k[4] < 3; // else it loads: that says nothing
++	if (playing) s.late = s.late * 0.75 + (double)bad / n * 0.25;
++	if (!g_clock.on) return;
++	if (g_clock.up && g_clock.trial) {
++		if (g_clock.skip ? g_clock.skip-- : !playing) return;
++		g_clock.n += n, g_clock.bad += bad;
++		if (now - g_clock.since < 14000) return;
++		const double after = g_clock.n ? (double)g_clock.bad / g_clock.n : 1;
++		g_clock.trial = false;
++		if (after > g_clock.before * 0.9) {
++			fprintf(stderr, "[clock] a higher one does not help: %.1f %% late, %.1f %% before; again in %.0f s\n", after * 100, g_clock.before * 100, g_clock.wait);
++			ClockAsk(false, now);
++			g_clock.hold = now + g_clock.wait * 1000, g_clock.wait = g_clock.wait < 120 ? g_clock.wait * 2 : g_clock.wait, g_clock.late = 0;
++		} else g_clock.wait = 30;
++		return;
++	}
++	if (g_clock.up) {
++		if (now - g_clock.since < g_clock.stay * 1000) return;
++		ClockAsk(false, now), g_clock.late = 0;
++		return;
++	}
++	if (!playing) return;
++	g_clock.late = g_clock.late * 0.75 + (double)bad / n * 0.25;
++	if (g_clock.late < 0.01 || now < g_clock.hold || HxClock() > 0.97) return;
++	g_clock.stay = g_clock.since && now - g_clock.since < 40000 ? (g_clock.stay < 600 ? g_clock.stay * 2 : g_clock.stay) : 30;
++	g_clock.before = g_clock.late, g_clock.trial = true, g_clock.skip = 1, g_clock.n = g_clock.bad = 0;
++	fprintf(stderr, "[clock] %.1f %% of the pictures come late: the GPU is asked for a higher one\n", g_clock.late * 100);
++	ClockAsk(true, now);
++}
++
++// ---- the console's beat after the screen's
++// The console's own clock ticks 60 times a second, the screen's nearly so: the one slides along the other, and for minutes on end the game's
++// pictures reach the X server just when it picks the next one for the screen. Then one comes too late by a hair and the next overtakes it: a
++// hitch in a game that draws perfectly evenly (Bloodborne 1.3 % of its pictures, Until Dawn 3.6 %). So the ticks are moved, by a tenth of a
++// millisecond at most each time, until the pictures arrive with some time to spare, and stay there.
++// AHEAD: how long before the beat that shows it a picture is sent. LEAST: the shortest that was ever enough. LOW, HIGH: 5 and 95 of a
++// hundred lie above. Only for screens whose beats fit into 1/60 s.
++static struct {
++	double   least, low, high, mid, shift; // ms
++	double   sent[16], x[16];
++	uint32_t n, lost, taken;
++	bool     on;
++} g_beat;
++static double BeatFold(double x) { // the beat nearest to the usual one
++	while (x - g_beat.mid > s.beat / 2) x -= s.beat;
++	while (g_beat.mid - x > s.beat / 2) x += s.beat;
++	return x;
++}
++static void BeatSent(uint32_t serial) { g_beat.sent[serial % 16] = Now(); }
++static void BeatSeen(uint32_t serial, double at, bool skipped) { // AT: of the last beat that showed one
++	static int off = -1;
++	if (off < 0) off = getenv("BCPS_SCREEN_LOCK") && *getenv("BCPS_SCREEN_LOCK") == '0';
++	const double each = 1000. / 60, k = floor(each / s.beat + 0.5);
++	if (off || k < 1 || fabs(k * s.beat - each) > 0.05 || s.serial - serial >= 16 || !at || s.aim) { g_beat.shift = 0; return; } // AIM: pictures are sent for a beat of their own
++	const double ahead = at - g_beat.sent[serial % 16];
++	if (!skipped && (ahead < 0 || ahead > 100)) return;
++	if (!g_beat.on) {
++		if (skipped) return;
++		g_beat.on = true, g_beat.n = 0, g_beat.least = g_beat.mid = ahead, g_beat.low = ahead - 0.5, g_beat.high = ahead + 0.5;
++	}
++	const double x = BeatFold(ahead);
++	if (!skipped) {
++		if (ahead < g_beat.least) g_beat.least = ahead;
++	} else {
++		g_beat.lost++;
++		if (x < g_beat.mid && x > g_beat.least) g_beat.least += x - g_beat.least < 0.25 ? x - g_beat.least : 0.25; // it was not enough this time
++	}
++	const double v = g_beat.n < 60 ? 0.4 : 0.1; // ms, towards the one side 19 times as fast as towards the other
++	g_beat.low += x < g_beat.low ? -v * 0.95 : v * 0.05, g_beat.high += x > g_beat.high ? v * 0.95 : -v * 0.05;
++	if (g_beat.high < g_beat.low + 0.2) g_beat.high = g_beat.low + 0.2;
++	g_beat.mid = (g_beat.low + g_beat.high) / 2;
++	const double spare = s.beat * 0.15, wide = g_beat.high - g_beat.low; // 2.5 ms at 60 Hz
++	if (++g_beat.n < 30 || wide > s.beat * 0.85) { g_beat.shift = 0; return; } // all over the place: a screen of another rate, or no even game
++	double       much = wide + 2 * spare < s.beat ? g_beat.low - (g_beat.least + spare) : g_beat.mid - (g_beat.least + s.beat / 2);
++	g_beat.shift = much > 4 ? 0.1 : much < -4 ? -0.1 : fabs(much) < 0.3 ? 0 : much / 40; // later ticks: less time ahead
++}
++double bcps_screen_shift(void) { // from the thread that shows
++	const double by = g_beat.shift;
++	if (!by) return 0;
++	g_beat.shift = 0, g_beat.taken++; // once for each picture seen; what is known moves along
++	g_beat.low -= by, g_beat.high -= by, g_beat.mid -= by;
++	return by;
++}
++
+ // ---- the X server's side
+ static void Drain(xcb_generic_event_t* g) {
+ 	const xcb_present_generic_event_t* e = (const xcb_present_generic_event_t*)g;
+@@ -374,7 +546,15 @@ static void Drain(xcb_generic_event_t* g) {
+ 		const xcb_present_complete_notify_event_t* i = (const xcb_present_complete_notify_event_t*)g;
+ 		if (i->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP) {
+ 			const double at = (double)i->ust / 1e3;
+-			if (getenv("BCPS_SCREEN_BEATS")) fprintf(stderr, "[screen] beat %llu at %.2f, picture %u, mode %d, sent %.2f\n", (unsigned long long)i->msc, at, i->serial, i->mode, Now());
++			static int beats = -1;
++			if (beats < 0) beats = getenv("BCPS_SCREEN_BEATS") != NULL;
++			if (beats) fprintf(stderr, "[screen] beat %llu at %.2f, picture %u, mode %d, sent %.2f, now %.2f; ahead %.2f to %.2f, least %.2f, shift %.3f\n", (unsigned long long)i->msc, at, i->serial, i->mode, g_beat.sent[i->serial % 16], Now(), g_beat.low, g_beat.high, g_beat.least, g_beat.shift);
++			if (i->mode != XCB_PRESENT_COMPLETE_MODE_SKIP && at - s.at < 1000) { // by the clock: the count does not go on by itself
++				const uint32_t k = (uint32_t)((at - s.at) / (s.beat > 4 ? s.beat : 1000. / 60) + 0.5);
++				s.gap[k < 4 ? k : 4]++, s.look[k < 4 ? k : 4]++;
++			}
++			if (i->mode != XCB_PRESENT_COMPLETE_MODE_SKIP) s.at = at; else s.skipped++;
++			BeatSeen(i->serial, s.at, i->mode == XCB_PRESENT_COMPLETE_MODE_SKIP);
+ 			s.msc = i->msc;
+ 		}
+ 		if (i->mode == XCB_PRESENT_COMPLETE_MODE_COPY || i->mode == XCB_PRESENT_COMPLETE_MODE_SUBOPTIMAL_COPY) s.st.copied++;
+@@ -469,6 +649,7 @@ static int OpenAll(const char* display, uint32_t window) {
+ 	s.upscale = !(u && *u == '0');
+ 	s.rows = getenv("BCPS_SCREEN_ROWS") ? (uint32_t)atoi(getenv("BCPS_SCREEN_ROWS")) : 0;
+ 	s.beat = 1000.0 / 60;
++	memset(&g_beat, 0, sizeof g_beat);
+ 	s.sharp = exp2f(-(h && *h ? strtof(h, NULL) : 0.4f));
+ 	return 0;
+ }
+@@ -507,6 +688,7 @@ int bcps_screen_open(const char* display, uint32_t window, char* err, size_t err
+ }
+ void bcps_screen_close(void) {
+ 	pthread_mutex_lock(&s.lock);
++	if (g_clock.up) ClockAsk(false, Now());
+ 	CloseAll();
+ 	pthread_mutex_unlock(&s.lock);
+ }
+@@ -517,11 +699,12 @@ void bcps_screen_upscale(bool on, float soft) {
+ 	pthread_mutex_unlock(&s.lock);
+ }
+ bool bcps_screen_has(uint64_t uid) {
+-	pthread_mutex_lock(&s.lock);
+-	Pic* p = Find(uid);
+-	if (p) p->use = s.use; // not given back before it is shown
+-	pthread_mutex_unlock(&s.lock);
+-	return p != NULL;
++	for (int i = 0; uid && i < PICS; i++) {
++		if (__atomic_load_n(&g_have[i].known, __ATOMIC_SEQ_CST) != uid) continue;
++		__atomic_store_n(&g_have[i].asked, uid, __ATOMIC_SEQ_CST); // not given back before it is shown
++		return __atomic_load_n(&g_have[i].known, __ATOMIC_SEQ_CST) == uid;
++	}
++	return false;
+ }
+ int bcps_screen_import(uint64_t uid, int dmabuf) {
+ 	pthread_mutex_lock(&s.lock);
+@@ -634,6 +817,7 @@ static void DimLook(const BcpsScreenPic* pic) {
+ }
+ static void Send(Screen* o, uint64_t beat) { // to be shown at BEAT, 0: the next one
+ 	o->busy = true, o->serial = ++s.serial;
++	BeatSent(o->serial);
+ 	xcb_present_pixmap(s.x, s.window, o->pixmap, o->serial, 0, 0, 0, 0, 0, 0, 0, XCB_PRESENT_OPTION_NONE, beat, 0, 0, 0, NULL);
+ }
+ static int Show(const BcpsScreenPic* pic, bool again, uint32_t w, uint32_t h, const BcpsScreenOver* over, uint8_t* grab) {
+@@ -756,10 +940,13 @@ static int Show(const BcpsScreenPic* pic, bool again, uint32_t w, uint32_t h, co
+ 	xcb_flush(s.x);
+ 	s.st.shown++, s.st.upscaled = fsr, s.st.helix = done, s.st.makes = ready && s.hx.fg;
+ 	s.gpu += ms, s.wait += t1 - t0, s.n++;
++	ClockLook(t0);
+ 	if (t0 - s.said > 10000) {
+ 		s.st.gpu_ms = s.gpu / s.n, s.st.wait_ms = s.wait / s.n;
+ 		if (any) fprintf(stderr, "[screen] %s, %ux%u to %ux%u%s, GPU %.2f ms, waited %.2f ms for a buffer; %llu shown, %llu left out, %llu copied\n", done ? "HelixSR" : fsr ? "FSR 1" : "plain", pic->w, pic->h, done || !fsr ? rw : fw, done || !fsr ? rh : fh, fsr && !done && less ? ", enlarged" : "", s.st.gpu_ms, s.st.wait_ms,
+ 		                 (unsigned long long)s.st.shown, (unsigned long long)s.st.dropped, (unsigned long long)s.st.copied);
++		if (any) fprintf(stderr, "[beats] from one picture to the next: 1 for %u, 2 for %u, 3 for %u, more for %u; %u overtaken; sent %.1f to %.1f ms ahead, %.1f is enough\n", s.gap[0] + s.gap[1], s.gap[2], s.gap[3], s.gap[4], s.skipped, g_beat.low, g_beat.high, g_beat.least);
++		memset(s.gap, 0, sizeof s.gap), s.skipped = 0;
+ 		if (s.fg_n) fprintf(stderr, "[frames] %llu made, GPU %.2f ms each, a beat is %.2f ms\n", (unsigned long long)s.st.made, s.fg_ms / s.fg_n, s.beat);
+ 		s.said = t0, s.gpu = s.wait = s.fg_ms = 0, s.n = s.fg_n = 0;
+ 	}
+diff --git a/src/graphics/presentation/screen/bcps_screen.h b/src/graphics/presentation/screen/bcps_screen.h
+index 9d2cfead..77463f7e 100644
+--- a/src/graphics/presentation/screen/bcps_screen.h
++++ b/src/graphics/presentation/screen/bcps_screen.h
+@@ -77,6 +77,9 @@ int  bcps_screen_read(const BcpsScreenPic* pic, uint8_t* out);
+ // A BC7 picture, BLOCKS as in a DDS file, brought to OUT_W x OUT_H: straight RGBA8.
+ int  bcps_screen_bc7(const void* blocks, uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, uint8_t* out);
+ void bcps_screen_stat(BcpsScreenStat* st);
++// By how many ms the next tick of the console's screen is to come later (below 0: earlier), so that its pictures reach the X server with time
++// to spare before the real screen's beat. From the thread that shows, once a tick.
++double bcps_screen_shift(void);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index f137ed6e..bea8961e 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/presentation/window/hostInput.h"
++#include "graphics/presentation/window/stickTouchPad.h"
+ 
+ #include <SDL3/SDL.h>
+ 
+@@ -12,6 +13,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdlib>
++#include <functional>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -181,23 +183,7 @@ constexpr int   TOUCHPAD_SWIPE_POLL_MS = 8;
+ // bags and maps with it and some stories stop at a swipe. A tap clicks it, Back held clicks it for as long; the right
+ // stick while Back is held is a finger on it, and Back with the right stick pressed leaves the stick a finger until the
+ // same again, for two hands on the sticks. The gyro toggle, which Back is by default, can still be mapped.
+-struct StickTouchPad {
+-	bool                 held      = false; // Back is
+-	bool                 used      = false; // with the stick, so its release is no click
+-	bool                 clicking  = false;
+-	bool                 latched   = false;
+-	bool                 swallowed = false; // the right stick's press was, so its release is too
+-	bool                 finger    = false;
+-	bool                 spent     = false; // the finger was lifted on the stick's way back; it has to be let go first
+-	float                reach     = 0.0f;  // the farthest the stick was in this swipe
+-	std::array<float, 2> stick {};
+-	uint64_t             click_at  = 0; // Back held alone until then clicks
+-	uint64_t             click_end = 0; // and a tap's click ends then
+-};
+-
+-constexpr uint64_t STICK_TOUCHPAD_HOLD_MS  = 250;
+-constexpr uint64_t STICK_TOUCHPAD_TAP_MS   = 80;
+-constexpr float    STICK_TOUCHPAD_DEADZONE = 0.3f;
++using StickTouchPad = Bcps::StickTouchPad<std::function<void(int, bool, float, float)>, std::function<void(bool)>>;
+ 
+ std::unordered_map<int, StickTouchPad> g_stick_touchpads;
+ 
+@@ -675,121 +661,41 @@ bool LacksTouchPad(int id) {
+ 	return pad != nullptr && !GetInputMap().CustomPad() && SDL_GetNumGamepadTouchpads(pad) <= 0;
+ }
+ 
+-void StickTouchPadClick(int id, StickTouchPad& state, bool down) {
+-	if (state.clicking != down) {
+-		state.clicking = down;
+-		Controller::SetTouchPad(id, 0, down, 0.25f, 0.5f);
+-		Controller::SetButton(id, Controller::PAD_BUTTON_TOUCH_PAD, down);
+-	}
+-}
+-
+-void StickTouchPadLift(int id, StickTouchPad& state) {
+-	if (state.finger) {
+-		state.finger = false;
+-		Controller::SetTouchPad(id, 1, false, 0.5f, 0.5f, false);
+-	}
+-}
+-
+-// The finger goes down across the middle from where the stick points and is lifted once the stick turns back: letting
+-// go of the stick is not a swipe the other way.
+-void StickTouchPadMove(int id, StickTouchPad& state) {
+-	const float reach = std::min(std::hypot(state.stick[0], state.stick[1]), 1.0f);
+-	if (reach < STICK_TOUCHPAD_DEADZONE) {
+-		StickTouchPadLift(id, state);
+-		state.spent = false;
+-		state.reach = 0.0f;
+-		return;
+-	}
+-	if (state.held) {
+-		state.used = true;
+-		StickTouchPadClick(id, state, false);
+-	}
+-	if (state.spent) {
+-		return;
+-	}
+-	state.reach = std::max(state.reach, reach);
+-	if (reach < 0.8f * state.reach) {
+-		StickTouchPadLift(id, state);
+-		state.spent = true;
+-		return;
+-	}
+-	const auto place = [&](float along) {
+-		Controller::SetTouchPad(id, 1, true, 0.5f + along * state.stick[0] / reach, 0.5f + along * state.stick[1] / reach, false);
++StickTouchPad& StickTouchPadOf(int id) {
++	const auto touch = [id](int finger, bool down, float x, float y) {
++		if (finger == 0) {
++			Controller::SetTouchPad(id, 0, down, 0.25f, y); // the click
++		} else {
++			Controller::SetTouchPad(id, finger, down, x, y, false);
++		}
+ 	};
+-	if (!state.finger) {
+-		state.finger = true;
+-		place(-0.35f);
+-	}
+-	place(-0.35f + 0.75f * (reach - STICK_TOUCHPAD_DEADZONE) / (1.0f - STICK_TOUCHPAD_DEADZONE));
++	const auto click = [id](bool down) { Controller::SetButton(id, Controller::PAD_BUTTON_TOUCH_PAD, down); };
++	return g_stick_touchpads.try_emplace(id, touch, click).first->second;
+ }
+ 
+ // True when the button was Back's, or the right stick's press with it.
+ bool StickTouchPadButton(int id, int button, bool down) {
+ 	if (button == SDL_GAMEPAD_BUTTON_BACK && LacksTouchPad(id)) {
+-		auto&          state = g_stick_touchpads[id];
+-		const uint64_t now   = SDL_GetTicks();
+-		if (down) {
+-			state.held     = true;
+-			state.used     = false;
+-			state.click_at = now + STICK_TOUCHPAD_HOLD_MS;
+-			StickTouchPadClick(id, state, false);
+-			state.click_end = 0;
+-			return true;
+-		}
+-		state.held     = false;
+-		state.click_at = 0;
+-		if (state.clicking) {
+-			StickTouchPadClick(id, state, false);
+-		} else if (!state.used) {
+-			StickTouchPadClick(id, state, true);
+-			state.click_end = now + STICK_TOUCHPAD_TAP_MS;
+-		}
+-		if (!state.latched) {
+-			StickTouchPadLift(id, state);
+-			state.spent = false;
+-			state.reach = 0.0f;
+-			Controller::SetRightStick(id, 128 + static_cast<int>(state.stick[0] * 127.0f), 128 + static_cast<int>(state.stick[1] * 127.0f));
++		auto& state = StickTouchPadOf(id);
++		state.View(down, SDL_GetTicks());
++		if (!state.TakesStick()) { // the game gets the stick back where it is
++			Controller::SetRightStick(id, 128 + static_cast<int>(state.StickAt(false) * 127.0f), 128 + static_cast<int>(state.StickAt(true) * 127.0f));
+ 		}
+ 		return true;
+ 	}
+ 	if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+ 		const auto it = g_stick_touchpads.find(id);
+-		if (it == g_stick_touchpads.end()) {
+-			return false;
+-		}
+-		auto& state = it->second;
+-		if (down && state.held) {
+-			state.latched   = !state.latched;
+-			state.used      = true;
+-			state.swallowed = true;
+-			StickTouchPadClick(id, state, false);
+-			return true;
+-		}
+-		if (!down && state.swallowed) {
+-			state.swallowed = false;
+-			return true;
+-		}
++		return it != g_stick_touchpads.end() && it->second.StickPress(down);
+ 	}
+ 	return false;
+ }
+ 
+-// The clicks of Back that end or begin with time.
+ int PollStickTouchPads(uint64_t now_ms) {
+ 	int wait = -1;
+ 	for (auto& [id, state]: g_stick_touchpads) {
+-		if (state.held && !state.used && !state.clicking && state.click_at != 0 && now_ms >= state.click_at) {
+-			StickTouchPadClick(id, state, true);
+-			state.click_at = 0;
+-		}
+-		if (state.click_end != 0 && now_ms >= state.click_end) {
+-			StickTouchPadClick(id, state, false);
+-			state.click_end = 0;
+-		}
+-		const uint64_t next = state.click_end != 0                                  ? state.click_end
+-		                      : state.held && !state.used && state.click_at != 0 ? state.click_at
+-		                                                                            : 0;
+-		if (next != 0 && (wait < 0 || static_cast<int>(next - now_ms) < wait)) {
+-			wait = static_cast<int>(next - now_ms);
++		state.Poll(now_ms);
++		if (const int next = state.Wait(now_ms); next >= 0 && (wait < 0 || next < wait)) {
++			wait = next;
+ 		}
+ 	}
+ 	return wait;
+@@ -881,20 +787,18 @@ bool HostInputPadRightStick(int id, bool horizontal, int value) {
+ 	if (!LacksTouchPad(id)) {
+ 		return false;
+ 	}
+-	auto& state                       = g_stick_touchpads[id];
+-	state.stick[horizontal ? 0 : 1] = std::clamp(static_cast<float>(value - 128) / 127.0f, -1.0f, 1.0f);
+-	if (!state.held && !state.latched) {
++	auto& state = StickTouchPadOf(id);
++	state.Stick(!horizontal, static_cast<float>(value - 128) / 127.0f);
++	if (!state.TakesStick()) {
+ 		return false;
+ 	}
+ 	Controller::SetRightStick(id, 128, 128);
+-	StickTouchPadMove(id, state);
+ 	return true;
+ }
+ 
+ void HostInputDisconnectGamepad(int id) {
+ 	if (const auto it = g_stick_touchpads.find(id); it != g_stick_touchpads.end()) {
+-		StickTouchPadClick(id, it->second, false);
+-		StickTouchPadLift(id, it->second);
++		it->second.Gone();
+ 		g_stick_touchpads.erase(it);
+ 	}
+ 	g_pad_trigger_pressed.erase(id);
+diff --git a/src/graphics/presentation/window/stickTouchPad.h b/src/graphics/presentation/window/stickTouchPad.h
+new file mode 100644
+index 00000000..403c6eaa
+--- /dev/null
++++ b/src/graphics/presentation/window/stickTouchPad.h
+@@ -0,0 +1,185 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++// A pad without a touch pad (an Xbox layout, and every pad behind Steam Input): its View button is the touch pad. Games open maps and
++// bags with the pad's click, and some stories stop until a finger has moved over it (Until Dawn). The same file serves both halves of BCCS, PS4 and PS5:
++//   a tap clicks it, View held alone clicks it for as long;
++//   the right stick while View is held is a finger on it: it goes down opposite to where the stick points and moves across the middle,
++//   no faster than a hand does: a game looks at the pad once a frame and has to see it on its way;
++//   a stick that is not at rest when View goes down stays the game's until it is: who opens the map while turning wants the map;
++//   View with the right stick pressed leaves the stick a finger until the same again, for two hands on the sticks.
++// Only the console's own state is written here; who calls it holds the lock. TOUCH(finger, down, x, y), CLICK(down). Test: proto/run/pad_test.cpp.
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace Bcps {
++
++template <typename Touch, typename Click>
++class StickTouchPad {
++public:
++    StickTouchPad(Touch touch_, Click click_) : touch(touch_), click(click_) {}
++
++    // The stick belongs to the touch pad: the game is to see it at rest.
++    bool TakesStick() const {
++        return latched || (held && !turning);
++    }
++    void View(bool down, uint64_t now) {
++        if (down) {
++            held = true, used = false, turning = std::hypot(stick[0], stick[1]) >= kRest;
++            Press(false);
++            press_end = 0, press_at = now + kHold;
++            return;
++        }
++        if (!held) {
++            return;
++        }
++        held = false, press_at = 0;
++        if (pressed) {
++            Press(false);
++        } else if (!used) {
++            Press(true);
++            press_end = now + kTap;
++        }
++        if (!latched) {
++            leave = finger;
++            spent = false, reach = 0;
++        }
++    }
++    // True: that press was meant for this here, not for the game.
++    bool StickPress(bool down) {
++        if (down && held) {
++            latched = !latched, used = swallowed = true, turning = false;
++            Press(false);
++            leave = finger && !latched;
++            return true;
++        }
++        if (!down && swallowed) {
++            swallowed = false;
++            return true;
++        }
++        return false;
++    }
++    void Stick(bool vertical, float value) { // -1..1
++        stick[vertical] = std::clamp(value, -1.0f, 1.0f);
++        turning = turning && std::hypot(stick[0], stick[1]) >= kRest;
++        if (TakesStick()) {
++            Move();
++        }
++    }
++    float StickAt(bool vertical) const {
++        return stick[vertical];
++    }
++    void Poll(uint64_t now) { // clicks that begin or end with time
++        if (press_at && now >= press_at) {
++            press_at = 0;
++            if (held && !used) {
++                Press(true);
++            }
++        }
++        if (press_end && now >= press_end) {
++            press_end = 0;
++            Press(false);
++        }
++        if (finger) {
++            const float step = fresh ? 0.0f : std::min<uint64_t>(now - moved, 20) * kSpeed; // it goes down first and moves then
++            fresh = false;
++            const float x = goal[0] - at[0], y = goal[1] - at[1], left = std::hypot(x, y);
++            if (left > step) {
++                at[0] += x / left * step, at[1] += y / left * step;
++            } else {
++                at[0] = goal[0], at[1] = goal[1];
++            }
++            if (left > 0 && step > 0) {
++                touch(1, true, at[0], at[1]);
++            }
++            if (leave && left <= step) {
++                Lift();
++            }
++        }
++        moved = now;
++    }
++    int Wait(uint64_t now) const { // ms until Poll has something to do; -1: nothing
++        uint64_t next = press_at && press_end ? std::min(press_at, press_end) : press_at + press_end;
++        if (finger && (leave || at[0] != goal[0] || at[1] != goal[1])) {
++            next = now + 4;
++        }
++        return !next ? -1 : next > now ? static_cast<int>(next - now) : 0;
++    }
++    void Gone() { // the pad is
++        Press(false);
++        Lift();
++        held = used = latched = swallowed = spent = turning = false;
++        press_at = press_end = 0;
++        stick[0] = stick[1] = reach = 0;
++    }
++
++private:
++    static constexpr uint64_t kHold = 250, kTap = 80; // ms
++    static constexpr float kRest = 0.3f, kFrom = -0.35f, kWay = 0.75f, kSpeed = kWay / 100; // of the pad, a ms
++
++    void Press(bool down) {
++        if (pressed != down) {
++            pressed = down;
++            touch(0, down, 0.5f, 0.5f);
++            click(down);
++        }
++    }
++    void Lift() {
++        if (finger) {
++            finger = leave = false;
++            touch(1, false, at[0], at[1]);
++        }
++    }
++    // Lifted once the stick turns back, at the end of its way: letting go of the stick is no swipe the other way.
++    void Move() {
++        const float full = std::hypot(stick[0], stick[1]), far = std::min(full, 1.0f);
++        if (far < kRest) {
++            leave = finger;
++            spent = false, reach = 0;
++            return;
++        }
++        if (held) {
++            used = true;
++            Press(false);
++        }
++        if (spent) {
++            return;
++        }
++        reach = std::max(reach, far);
++        if (far < 0.8f * reach) {
++            leave = finger;
++            spent = true;
++            return;
++        }
++        if (leave) { // the one before is still on its way
++            Lift();
++        }
++        const float along = kFrom + kWay * (reach - kRest) / (1.0f - kRest); // REACH: on the stick's way back the finger still goes to the end
++        for (int i = 0; i < 2; i++) {
++            goal[i] = 0.5f + along * stick[i] / full;
++            if (!finger) {
++                at[i] = 0.5f + kFrom * stick[i] / full;
++            }
++        }
++        if (!finger) {
++            finger = fresh = true;
++            touch(1, true, at[0], at[1]);
++        }
++    }
++
++    Touch touch;
++    Click click;
++    bool held = false;      // View is
++    bool turning = false;   // the stick was not at rest when View went down, nor since
++    bool used = false;      // with the stick, so letting go of it is no click
++    bool pressed = false;   // the touch pad is
++    bool fresh = false;     // the finger has just gone down
++    bool latched = false, swallowed = false; // the stick's press was ours, so its release is
++    bool finger = false, spent = false;      // on the pad; lifted on the stick's way back, it has to come to rest first
++    float reach = 0;        // the farthest the stick was in this swipe
++    bool leave = false;     // it goes up when it is where it was to go
++    float stick[2]{}, at[2]{0.5f, 0.5f}, goal[2]{};
++    uint64_t press_at = 0, press_end = 0, moved = 0;
++};
++
++} // namespace Bcps
+diff --git a/tests/HostInputTests.cpp b/tests/HostInputTests.cpp
+index b1b8613a..d37e6897 100644
+--- a/tests/HostInputTests.cpp
++++ b/tests/HostInputTests.cpp
+@@ -269,6 +269,11 @@ void TestStickTouchPad() {
+ 	const auto back  = [](bool down) { HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, down); };
+ 	const auto press = [](bool down) { HostInputPadButton(1, SDL_GAMEPAD_BUTTON_RIGHT_STICK, down); };
+ 	const auto up    = [](int value) { return HostInputPadRightStick(1, false, value); };
++	const auto pass  = [](int ms) {
++		for (int i = 0; i < ms; i += 4) {
++			(void)WaitAt(now + 4);
++		}
++	};
+ 	Fake::touchpads  = 1;
+ 	Check(!up(0), "a pad with a touch pad lost its right stick");
+ 	Fake::touchpads = 0;
+@@ -293,10 +298,12 @@ void TestStickTouchPad() {
+ 	back(true);
+ 	pad_touches.clear();
+ 	Check(up(60) && up(0) && up(20) && up(80) && up(128), "the stick was not taken with Back held");
+-	Check(pad_touches.size() == 5 && Near(pad_touches[0].y, 0.85f) && pad_touches[1].y < 0.85f && pad_touches[2].y < 0.11f &&
+-	          pad_touches[3].down && !pad_touches[4].down,
++	pass(200); // all of it came at once; the finger takes its time
++	Check(pad_touches.size() > 20 && Near(pad_touches[0].y, 0.85f) && Near(pad_touches[pad_touches.size() - 2].y, 0.1f) && !pad_touches.back().down,
+ 	      "a flick up is not one stroke up across the middle");
+-	(void)WaitAt(3300);
++	for (std::size_t i = 1; i < pad_touches.size(); i++) {
++		Check(pad_touches[i].y <= pad_touches[i - 1].y && pad_touches[i].y > pad_touches[i - 1].y - 0.05f, "the finger jumped");
++	}
+ 	back(false);
+ 	Check(guest_buttons == 0 && WaitAt(3400) == 1000, "a swipe clicked too");
+ 	Check(!up(0) && !up(128), "the stick stayed taken after Back");
+@@ -307,13 +314,22 @@ void TestStickTouchPad() {
+ 	back(false);
+ 	Check(guest_buttons == 0, "leaving the stick a finger pressed something");
+ 	pad_touches.clear();
+-	Check(up(255) && up(128) && pad_touches.size() == 3 && Near(pad_touches[0].y, 0.15f) && Near(pad_touches[1].y, 0.9f),
++	Check(up(255) && up(128), "the stick is no finger without Back");
++	pass(200);
++	Check(pad_touches.size() > 20 && Near(pad_touches[0].y, 0.15f) && Near(pad_touches[pad_touches.size() - 2].y, 0.9f),
+ 	      "the stick is no finger without Back");
+ 	back(true);
+ 	press(true);
+ 	press(false);
+ 	back(false);
+ 	Check(!up(255) && !up(128), "the stick stayed a finger");
++	Check(!up(255), "the stick was taken");
++	back(true);
++	pass(60);
++	Check(!up(250), "a turning stick was taken by Back");
++	back(false);
++	Check(guest_buttons == PAD_BUTTON_TOUCH_PAD && !up(128), "a tap while turning did not click");
++	pass(100);
+ 	press(true);
+ 	Check(guest_buttons == PAD_BUTTON_R3, "the right stick's press was lost");
+ 	press(false);
+-- 
+2.55.0
+

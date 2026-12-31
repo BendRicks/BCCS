@@ -1,0 +1,52 @@
+BCCS (MIT, as Mesa): the driver finds drirc.d in its own folder. Without it no application got the options Mesa has for it.
+
+--- a/src/util/xmlconfig.c
++++ b/src/util/xmlconfig.c
+@@ -42,6 +42,7 @@
+ #include <unistd.h>
+ #include <errno.h>
+ #include <dirent.h>
++#include <dlfcn.h>
+ #include <sys/stat.h>
+ #endif
+ #ifdef NO_REGEX
+@@ -1469,7 +1470,29 @@
+          break;
+       }
+    }
++}
++
++#if WITH_XMLCONFIG
++/* BCCS: this driver lies in a folder of its own, wherever that is, with the
++ * options for applications that belong to its version next to it. */
++static bool
++parseConfigDirBesideDriver(struct OptConfData *data)
++{
++   Dl_info self;
++   char dir[PATH_MAX];
++
++   if (!dladdr((void *)parseConfigDirBesideDriver, &self) || !self.dli_fname)
++      return false;
++
++   const char *slash = strrchr(self.dli_fname, '/');
++   if (!slash || snprintf(dir, sizeof(dir), "%.*s/drirc.d", (int)(slash - self.dli_fname),
++                          self.dli_fname) >= (int)sizeof(dir) || access(dir, R_OK))
++      return false;
++
++   parseConfigDir(data, dir);
++   return true;
+ }
++#endif
+ 
+ void
+ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
+@@ -1512,7 +1535,8 @@
+          free(dir);
+       }
+    } else {
+-      parseConfigDir(&userData, DATADIR "/drirc.d");
++      if (!parseConfigDirBesideDriver(&userData))
++         parseConfigDir(&userData, DATADIR "/drirc.d");
+       parseOneConfigFile(&userData, SYSCONFDIR "/drirc");
+       parseConfigDir(&userData, SYSCONFDIR "/drirc.d");
+    }

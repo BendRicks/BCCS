@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// For the picture made between two (../fg.c): which pixels of the scene stand still on the screen while the world behind them turns: a game's
+// letters, signs and bars, whoever the camera follows. There this picture equals the last one at the same place, and not where the camera
+// says it came from. One pixel says little (a pattern may fit by chance): those around it must not say the opposite. And where the turn puts one
+// letter on another, nothing can be told: what was known from the pictures before stays, until something speaks against it.
+// It counts fully from the second picture on (mend.comp): parts of a figure the camera follows stand still for one.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D tNow; // the finished pictures
+layout(set = 0, binding = 1) uniform texture2D tLast;
+layout(set = 0, binding = 2) uniform texture2D tDepth;
+layout(set = 0, binding = 3, r8) uniform image2D uStill;
+layout(set = 0, binding = 4) uniform sampler sLinear;
+layout(push_constant) uniform P {
+	vec4  row0, row1, row3; // this frame's clip space -> the last one's
+	vec4  scale;            // xy: the buffer's depth to that of clip space
+	vec4  rect;             // where the scene lies in the picture: begin, size, of 1
+	uvec2 size;             // of the scene
+	uvec2 picture;
+	uint  fresh;            // nothing is known from before
+};
+shared float s_e[144]; // how much better standing still explains it than the camera
+shared bool  s_hit[144], s_same[144];
+void main() {
+	const int   id = int(gl_LocalInvocationIndex);
+	const ivec2 first = ivec2(gl_WorkGroupID.xy) * 8 - 2, p = ivec2(gl_GlobalInvocationID.xy);
+	for (int i = id; i < 144; i += 64) {
+		const vec2  s = (vec2(clamp(first + ivec2(i % 12, i / 12), ivec2(0), ivec2(size) - 1)) + 0.5) / vec2(size), uv = rect.xy + s * rect.zw;
+		const vec4  q = vec4(s.x * 2 - 1, 1 - s.y * 2, texelFetch(tDepth, ivec2(s * vec2(size)), 0).r * scale.x + scale.y, 1);
+		const vec2  mv = (vec2(dot(row0, q), dot(row1, q)) / max(dot(row3, q), 1e-4) - q.xy) * vec2(0.5, -0.5);
+		const vec3  now = textureLod(sampler2D(tNow, sLinear), uv, 0).rgb;
+		const vec3  a = abs(now - textureLod(sampler2D(tLast, sLinear), uv, 0).rgb), b = abs(now - textureLod(sampler2D(tLast, sLinear), uv + mv * rect.zw, 0).rgb);
+		const float same = max(a.r, max(a.g, a.b)), moved = max(b.r, max(b.g, b.b));
+		const bool  turns = dot(mv * vec2(size), mv * vec2(size)) > 2;
+		s_e[i] = turns ? clamp(moved - same, -0.3, 0.3) : 0;
+		s_same[i] = same < 0.05;
+		s_hit[i] = turns && same < 0.05 && moved - same > 0.08;
+	}
+	barrier();
+	if (any(greaterThanEqual(p, ivec2(size)))) return;
+	const ivec2 at = ivec2(gl_LocalInvocationID.xy) + 2;
+	float yes = 0, no = 0;
+	bool  hit = false;
+	for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+		const int i = (at.y + y) * 12 + at.x + x;
+		yes += max(s_e[i] - 0.04, 0), no += max(-s_e[i] - 0.04, 0);
+		if (abs(x) < 2 && abs(y) < 2) hit = hit || s_hit[i]; // its soft edge with it
+	}
+	const int   me = at.y * 12 + at.x;
+	const float before = fresh != 0 || !s_same[me] || no > 0.1 + yes ? 0 : imageLoad(uStill, p).r;
+	imageStore(uStill, p, vec4(hit && yes > 2 * no ? before + 0.5 : before - (s_e[me] != 0 ? 0.01 : 0)));
+}

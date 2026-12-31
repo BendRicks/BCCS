@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:27:46 +0100
+Subject: [PATCH 11/11] The user's limit of frames per second; Steam beside a game: a
+ scope of its own, its middle button, by the game's memory
+
+KYTY_FPS_CAP holds an early flip in the queue; the vblanks keep their rate. kytyps5-run.sh reads fps-cap/<title id> and steam/<title id>.
+
+---
+ src/graphics/presentation/flipCap.h    | 35 +++++++++++++++++++
+ src/graphics/presentation/gameMenu.cpp |  9 +++++
+ src/graphics/presentation/videoOut.cpp | 26 ++++++++++++--
+ tests/VideoOutVrrTests.cpp             | 41 ++++++++++++++++++++++
+ tools/kytyps5-native/kytyps5-run.sh    | 48 +++++++++++++++++++++++++-
+ 5 files changed, 155 insertions(+), 4 deletions(-)
+ create mode 100644 src/graphics/presentation/flipCap.h
+
+diff --git a/src/graphics/presentation/flipCap.h b/src/graphics/presentation/flipCap.h
+new file mode 100644
+index 00000000..05dda675
+--- /dev/null
++++ b/src/graphics/presentation/flipCap.h
+@@ -0,0 +1,35 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_FLIPCAP_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_FLIPCAP_H_
++
++#include <cstdlib>
++
++// The user's limit of frames per second (KYTY_FPS_CAP=10..360; anything else: none). A flip that comes
++// too early stays in the queue, so the title waits for it as it does for a slow display. The vblanks keep
++// their rate: a title that counts them runs at its own speed.
++namespace Libs::VideoOut::FlipCap {
++
++inline double PeriodOf(const char* v) {
++	const long n = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
++	return n >= 10 && n <= 360 ? 1.0 / static_cast<double>(n) : 0.0;
++}
++
++// Seconds between two flips; 0: no limit.
++inline double Period() {
++	static const double period = PeriodOf(std::getenv("KYTY_FPS_CAP"));
++	return period;
++}
++
++// `next`: when the port's next flip may be shown. `slack`: half a vblank period at a fixed rate, whose
++// flips can only be shown at a vblank, so that 45 at 60 Hz is three vblanks of four and not every second.
++inline bool Due(double next, double now, double slack) {
++	return now + slack >= next;
++}
++
++// `next` after a flip shown at `now`. The beat is kept from flip to flip; one a whole period late starts a new one.
++inline double After(double next, double now, double period) {
++	return now - next > period ? now + period : next + period;
++}
++
++} // namespace Libs::VideoOut::FlipCap
++
++#endif
+diff --git a/src/graphics/presentation/gameMenu.cpp b/src/graphics/presentation/gameMenu.cpp
+index 25dffa77..7073b9c8 100644
+--- a/src/graphics/presentation/gameMenu.cpp
++++ b/src/graphics/presentation/gameMenu.cpp
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cstdlib>
+ #include <mutex>
+ 
+ namespace Libs::Graphics {
+@@ -132,6 +133,14 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
+ 		}
+ 		const bool combination = (button == SDL_GAMEPAD_BUTTON_BACK && g_start_down) ||
+ 		                         (button == SDL_GAMEPAD_BUTTON_START && g_back_down);
++		// KYTY_MENU_GUIDE=0: Steam runs beside the game and opens its own menu with this button.
++		static const bool guide_is_steams = [] {
++			const char* v = std::getenv("KYTY_MENU_GUIDE");
++			return v != nullptr && v[0] == '0';
++		}();
++		if (button == SDL_GAMEPAD_BUTTON_GUIDE && guide_is_steams) {
++			return true;
++		}
+ 		if (button == SDL_GAMEPAD_BUTTON_GUIDE || combination) {
+ 			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
+ 			return true;
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 1572bd23..fcae9820 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -17,6 +17,7 @@
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/native_gpu/nativeShadow.h"
+ #include "graphics/presentation/displayVblank.h"
++#include "graphics/presentation/flipCap.h"
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/renderDoc.h"
+@@ -244,6 +245,7 @@ struct VideoOutConfig {
+ 	uint64_t                            pre_vblanks = 0;
+ 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
+ 	double                              vrr_flip_time = 0; // VRR: monotonic seconds of the last flip shown
++	double                              cap_next = 0; // FlipCap: when the next flip may be shown
+ 	VideoOutFlipStatus                  flip_status;
+ 	uint64_t                            current_flip_id = 0; // the request that put flip_status.currentBuffer on screen
+ 	// That request's source and, for an EOP flip reserved by SubmitEopFlip, the order in which its
+@@ -713,11 +715,16 @@ static int DeleteVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoOut
+ 	return result == LibKernel::KERNEL_ERROR_ENOENT ? OK : result;
+ }
+ 
++static double DirectNow();
++
+ // A flip is due once flip_rate + 1 vblanks have passed since the last flip, so a late frame flips
+ // at the next vblank.
+ static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
+ 	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
+ 
++	if (FlipCap::Period() != 0 && !FlipCap::Due(cfg.cap_next, DirectNow(), 0.5 / Config::GetVblankFrequency())) {
++		return false;
++	}
+ 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
+ }
+ 
+@@ -730,7 +737,7 @@ static Vrr::Timing VrrTimingNow() {
+ // (Vrr::FlipDue). A tenth of a millisecond of slack covers the clock reads between the vblank thread's
+ // wait and this check.
+ static bool IsFlipDueLocked(const VideoOutConfig& cfg, double now, const Vrr::Timing& timing) {
+-	return now + 1e-4 >= Vrr::FlipDue(cfg.vrr_flip_time, cfg.flip_rate, timing);
++	return now + 1e-4 >= std::max(Vrr::FlipDue(cfg.vrr_flip_time, cfg.flip_rate, timing), cfg.cap_next);
+ }
+ 
+ static bool IsValidBufferIndex(int index) {
+@@ -1010,6 +1017,7 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
+ 	config.flip_status.currentBuffer = -1;
+ 	config.pre_vblanks               = 0;
+ 	config.flip_vblank               = 0;
++	config.cap_next                  = 0;
+ 	config.vblank_status             = VideoOutVblankStatus();
+ 	for (auto& label: config.labels) {
+ 		std::atomic_ref<uint64_t>(label).store(0, std::memory_order_release);
+@@ -1240,7 +1248,8 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		total_wait -= frame_begin - sleep_begin;
+ 
+ 		VblankBegin();
+-		bool presented = m_flip_queue.Flip();
++		bool presented = FlipCap::Period() != 0 && m_flip_queue.PumpDirect();
++		presented |= m_flip_queue.Flip();
+ 		if (!presented && m_presenter.NeedsSystemOverlayRefresh() && OverlayFrameReady()) {
+ 			if (!m_presenter.PresentLastFrame()) {
+ 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
+@@ -2026,7 +2035,7 @@ double FlipQueue::VrrShowableAt(const Vrr::Timing& timing, uint64_t& serial, boo
+ 	for (auto* cfg: cfgs) {
+ 		if (cfg != nullptr) {
+ 			Common::LockGuard lock(cfg->mutex);
+-			due = std::min(due, Vrr::FlipDue(cfg->vrr_flip_time, cfg->flip_rate, timing));
++			due = std::min(due, std::max(Vrr::FlipDue(cfg->vrr_flip_time, cfg->flip_rate, timing), cfg->cap_next));
+ 		}
+ 	}
+ 	return due;
+@@ -2115,6 +2124,9 @@ bool FlipQueue::Flip(bool vrr, double now) {
+ 		auto&     r        = *it;
+ 		const int previous = r.cfg->flip_status.currentBuffer;
+ 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
++		if (const double cap = FlipCap::Period(); cap != 0) {
++			r.cfg->cap_next = FlipCap::After(r.cfg->cap_next, vrr ? now : DirectNow(), cap);
++		}
+ 		if (vrr) {
+ 			r.cfg->vrr_flip_time = now;
+ 		}
+@@ -2303,6 +2315,11 @@ bool FlipQueue::PumpDirectLocked(VideoOutConfig& cfg, double now) {
+ 		if (vrr && !m_direct_failed && !IsFlipDueLocked(cfg, now, VrrTimingNow())) {
+ 			break;
+ 		}
++		// The user's limit holds an early flip at a fixed rate too; the vblank thread sends it (PresentThread).
++		if (!vrr && !m_direct_failed && FlipCap::Period() != 0 &&
++		    !FlipCap::Due(cfg.cap_next, now, 0.5 / Config::GetVblankFrequency())) {
++			break;
++		}
+ 		r.state           = RequestState::Presenting;
+ 		r.direct_sent     = now;
+ 		r.direct_deadline = now;
+@@ -2332,6 +2349,9 @@ bool FlipQueue::PumpDirectLocked(VideoOutConfig& cfg, double now) {
+ 		if (vrr) {
+ 			cfg.vrr_flip_time = now;
+ 		}
++		if (const double cap = FlipCap::Period(); cap != 0) {
++			cfg.cap_next = FlipCap::After(cfg.cap_next, now, cap);
++		}
+ 		sent = true;
+ 		// 250 ms after the vblank it is due at (counted at 30 Hz, so a 120 Hz output is not shorter).
+ 		r.direct_deadline = now + 0.25 + static_cast<double>(target > last_msc ? target - last_msc : 1) / 30.0;
+diff --git a/tests/VideoOutVrrTests.cpp b/tests/VideoOutVrrTests.cpp
+index 631a895e..5714e196 100644
+--- a/tests/VideoOutVrrTests.cpp
++++ b/tests/VideoOutVrrTests.cpp
+@@ -1,5 +1,6 @@
+ // VRR vblank timing (graphics/presentation/vrr.h), driven through a simulated title and display.
+ #include "graphics/presentation/displayVblank.h"
++#include "graphics/presentation/flipCap.h"
+ #include "graphics/presentation/vrr.h"
+ 
+ #include <algorithm>
+@@ -127,9 +128,49 @@ void TestDisplayVblank() {
+ 	Check(Dv::Correction(tick, p60, Dv::Reading {100.0, 1.0 / 50.0}, lead, 0.0005) == 0, "no correction without a grid");
+ }
+ 
++// The user's limit of frames per second (graphics/presentation/flipCap.h): flips shown in `seconds` by a title that
++// always has one ready, on vblanks at `hz`, and the longest wait between two of them in vblanks.
++int CappedFlips(int cap, double hz, double seconds, int* longest) {
++	namespace Fc        = Libs::VideoOut::FlipCap;
++	const double period = 1.0 / cap;
++	double       next   = 0;
++	int          shown = 0, since = 0;
++	*longest = 0;
++	for (int i = 0; i < static_cast<int>(seconds * hz + 0.5); i++) {
++		const double now = 1000.0 + i / hz + (i % 3) * 0.0002; // the vblank thread wakes a little late now and then
++		since++;
++		if (Fc::Due(next, now, 0.5 / hz)) {
++			next     = Fc::After(next, now, period);
++			*longest = shown != 0 ? std::max(*longest, since) : 0;
++			since    = 0;
++			shown++;
++		}
++	}
++	return shown;
++}
++
++void TestFlipCap() {
++	namespace Fc = Libs::VideoOut::FlipCap;
++	Check(Fc::PeriodOf(nullptr) == 0 && Fc::PeriodOf("0") == 0 && Fc::PeriodOf("abc") == 0 && Fc::PeriodOf("5") == 0, "no limit");
++	Check(Near(Fc::PeriodOf("45"), 1.0 / 45.0), "a limit of 45");
++	int longest = 0;
++	for (const double hz: {60.0, 120.0}) {
++		for (int cap = 30; cap <= 60; cap += 5) {
++			const int shown = CappedFlips(cap, hz, 20.0, &longest);
++			Check(std::abs(shown - cap * 20) <= 2, "the limit is the rate, at every step of 5");
++			Check(longest <= static_cast<int>(std::ceil(hz / cap)), "and no frame waits longer than it has to");
++		}
++	}
++	Check(CappedFlips(90, 60.0, 20.0, &longest) == 1200 && longest == 1, "a limit above the vblank rate changes nothing");
++	// A title that stood still for a second does not get its frames back in a burst.
++	const double next = Fc::After(10.0, 11.0, 1.0 / 30.0);
++	Check(!Fc::Due(next, 11.0 + 1.0 / 60.0, 0.5 / 60.0), "no burst after a stop");
++}
++
+ } // namespace
+ 
+ int main() {
++	TestFlipCap();
+ 	TestFlipDue();
+ 	TestNextVblank();
+ 	TestTitles();
+diff --git a/tools/kytyps5-native/kytyps5-run.sh b/tools/kytyps5-native/kytyps5-run.sh
+index 734fc797..d9685c9a 100755
+--- a/tools/kytyps5-native/kytyps5-run.sh
++++ b/tools/kytyps5-native/kytyps5-run.sh
+@@ -21,6 +21,10 @@
+ # ~/.config/KytyPS5-Native/vblank/<title id> and ~/.config/KytyPS5-Native/vblank-default hold the refresh
+ # rate Kyty gives the game, in Hz (--vblank-frequency, 30 to 360; Kyty's default is 60). The game's file wins
+ # over the global one. The plugin writes them.
++# ~/.config/KytyPS5-Native/fps-cap/<title id>: the game's limit of frames per second, 10 to 360 (KYTY_FPS_CAP).
++# ~/.config/KytyPS5-Native/steam/<title id>: keep (as --keep-steam), unload, or auto, which is what a missing file means:
++# Steam stays with a game that left KEEP_FROM MB free on every start without it; ~/.local/share/KytyPS5-Native/memory/<title id>
++# has what was free at least. A Steam that stays is kept small by steam_lean.py, when that is here.
+ # Saves: ~/.local/share/KytyPS5-Native/data. Log: ~/.local/share/KytyPS5-Native/logs/<title id>.log
+ set -u
+ HERE=$(cd "$(dirname "$0")" && pwd)
+@@ -45,8 +49,17 @@ TITLE=$(printf '%s' "$PARAM" | grep -o '"titleId" *: *"[^"]*"' | head -1 | sed '
+ TITLE=${TITLE:-$(basename "$GAME" .zar)}
+ CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Native
+ SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native
+-mkdir -p "$SHARE/data" "$SHARE/logs"
++mkdir -p "$SHARE/data" "$SHARE/logs" "$SHARE/memory"
+ LOG=$SHARE/logs/$TITLE.log
++KEEP_FROM=1800
++case $(head -1 "$CONFIG/steam/$TITLE" 2>/dev/null | tr -d '[:space:]') in
++keep) KEEP_STEAM=1 ;;
++unload) KEEP_STEAM=0 ;;
++*)
++	left=$(head -1 "$SHARE/memory/$TITLE" 2>/dev/null | tr -d '[:space:]')
++	case $left in *[!0-9]* | "") ;; *) [ "$left" -ge "$KEEP_FROM" ] && [ -f "$HERE/steam_lean.py" ] && KEEP_STEAM=1 ;; esac
++	;;
++esac
+ ADDCONT_ARGS=()
+ if [ -f "$CONFIG/addcont/$TITLE" ]; then
+ 	while IFS= read -r line || [ -n "$line" ]; do
+@@ -89,12 +102,29 @@ done
+ case $vblank_hz in
+ [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) [ "$vblank_hz" -ge 30 ] && [ "$vblank_hz" -le 360 ] && VBLANK_ARGS=(--vblank-frequency "$vblank_hz") ;;
+ esac
++# The game's limit of frames per second, from its page in the plugin (KYTY_FPS_CAP).
++fps_cap=$(head -1 "$CONFIG/fps-cap/$TITLE" 2>/dev/null | tr -d '[:space:]')
++case $fps_cap in
++[0-9] | [0-9][0-9] | [0-9][0-9][0-9]) [ "$fps_cap" -ge 10 ] && [ "$fps_cap" -le 360 ] && export KYTY_FPS_CAP=$fps_cap ;;
++esac
+ # Games run on the gamescope Xwayland Steam gives them, the base layer is set on the root one (:0).
+ # Kyty reads gamescope's state (VRR, refresh rate) on the root one too.
+ export DISPLAY=${DISPLAY:-:1}
+ export KYTYPS5_ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
++# Steam opens its own menu with the pad's middle button; Kyty's stays on View + Menu and F10.
++[ "$KEEP_STEAM" = 1 ] && export KYTY_MENU_GUIDE=0
+ ROOT_DISPLAY=$KYTYPS5_ROOT_DISPLAY
+ 
++# Steam stays: the game gets a scope of its own, out of Steam's cgroup, so that Steam's memory can be given back
++# without the game's (steam_lean.py). It keeps its place in Steam's process tree, and its memory stays in RAM as below.
++if [ "$KEEP_STEAM" = 1 ] && [ -z "${KYTYPS5_SCOPE:-}" ] && grep -q steam-launcher.service /proc/self/cgroup; then
++	export KYTYPS5_SCOPE=1
++	swap=MemorySwapMax=0
++	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
++	systemctl --user show -p Version >/dev/null 2>&1 &&
++		exec systemd-run --user --scope --quiet --collect -p "$swap" "$0" "$@"
++fi
++
+ # One game at a time: two Kyty on the native path fight over the same GPU queues. The lock is held
+ # for the whole session (the exit video too); a second launch leaves at once, Steam untouched.
+ exec 9>"$SHARE/.running"
+@@ -242,6 +272,7 @@ front "$GAME_APPID"
+ 	elif [ -n "$VBLANK_FILE" ]; then
+ 		echo "refresh rate in $VBLANK_FILE is '$vblank_hz', not 30 to 360: left out"
+ 	fi
++	[ -n "${KYTY_FPS_CAP:-}" ] && echo "at most $KYTY_FPS_CAP frames per second"
+ 	if [ ${#PRESENT_ARGS[@]} -gt 0 ]; then
+ 		echo "present mode from $PRESENT: $present_mode"
+ 	elif [ -f "$PRESENT" ]; then
+@@ -253,6 +284,21 @@ front "$GAME_APPID"
+ 	echo "== exit=$?"
+ } >> "$LOG" 2>&1 &
+ EMUPID=$!
++if [ -n "${KYTYPS5_DETACHED:-}" ]; then
++	# What the game left free at least, for "auto" above. The first three minutes say nothing.
++	( low=999999 n=0
++	while sleep 5 && kill -0 $EMUPID 2>/dev/null; do
++		free=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
++		[ "$free" -lt "$low" ] && low=$free
++		n=$((n + 1))
++		[ $n -ge 36 ] && [ $((n % 12)) = 0 ] && {
++			was=$(cat "$SHARE/memory/$TITLE" 2>/dev/null)
++			[ "${was:-999999}" -gt "$low" ] && echo "$low" > "$SHARE/memory/$TITLE"
++		}
++	done ) 9>&- &
++elif [ -f "$HERE/steam_lean.py" ] && steam_unit_active; then
++	BCCS_ROOT_DISPLAY=$ROOT_DISPLAY python3 "$HERE/steam_lean.py" $EMUPID "$LOG" 9>&- &
++fi
+ # The exit video starts as soon as the user leaves from the menu, while the game shuts down.
+ ( while :; do
+ 	[ -e "$MARKER" ] && { play_video "$CONFIG/exit.webm"; rm -f "$MARKER"; break; }
+-- 
+2.55.0
+

@@ -1,0 +1,32 @@
+// The PS4's HTILE of a depth picture out of the one our own depth unit keeps for it (P4gDepthTarget.hz_off): a word per 8x8
+// pixels, only in another order. Table slots: 0 our words, 1 the PS4's, 2 parameters. One thread per word.
+// PS4: AMD's addrlib (ComputeHtileAddrFromCoord, Sea Islands, 8 pipes); ours: gfx1013, 32 KB for 1024x512 pixels (aco/ps4_dsurf .. htile).
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint d[]; } src;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 2, std430) readonly buffer Par {
+	uint w, h;              // tiles
+	uint pw, ph;            // pixels the picture has
+	uint pitch, flags, bpe; // tiles; 1 linear, 2 with stencil, 4 ZRANGE_PRECISION
+	uint at, words;         // first word of the slice, words of the buffer
+} p;
+uint B(uint v, uint n) { return v >> n & 1u; }
+void main() {
+	const uvec2 t = gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy;
+	if (t.x >= p.w || t.y >= p.h) return;
+	const uint o = B(t.x, 0) | B(t.y, 1) << 1 | B(t.x, 3) << 2 | B(t.y, 3) << 3 | B(t.x, 4) << 4 | B(t.y, 4) << 5 | B(t.x ^ t.y, 0) << 6 |
+	               B(t.x ^ t.y, 1) << 7 | (B(t.x, 3) ^ B(t.y, 2)) << 8 | (B(t.x, 2) ^ B(t.y, 3)) << 9 | B(t.x, 5) << 10 | B(t.y, 5) << 11 | B(t.x, 6) << 12;
+	const uint have = src.d[((t.y >> 6) * ((p.pw + 1023u) >> 10) + (t.x >> 7)) * 8192u + o];
+	const uint zmin = have >> 4 & 0x3fffu, zmax = have >> 18;
+	uint word = zmax << 18 | zmin << 4 | 15u;
+	if ((p.flags & 2u) != 0u) // base and how far the other end is, at most
+		word = ((p.flags & 4u) != 0u ? zmax : zmin) << 18 | (zmin == zmax ? 0u : 63u) << 12 | 0x3ffu;
+	const uint pipe = ((t.x ^ t.y ^ t.x >> 1) & 1u) | ((t.x >> 1 ^ t.y >> 1) & 1u) << 1 | ((t.x >> 2 ^ t.y >> 2) & 1u) << 2;
+	const bool lin = (p.flags & 1u) != 0u;
+	const uint mx = lin ? t.x : t.x & 63u, my = lin ? t.y : t.y & 63u;
+	uint e = (((my >> 2) * ((lin ? p.pitch : 64u) >> 2) + (mx >> 2)) << 1 & ~3u) | (t.x >> 1 & 1u) << 1 | ((t.x >> 1 ^ t.y) & 1u);
+	if (!lin) e += ((t.x >> 6) + (p.pitch + 63u) / 64u * (t.y >> 6)) * 512u;
+	const uint a = p.at + (((e >> 6) * 8u + pipe) << 6 | (e & 63u));
+	if (a < p.words) dst.d[a] = word;
+}

@@ -1,0 +1,20 @@
+// A slice of a guest surface (raw bytes in the game's memory) into an image. Table slots: 0 bytes, 1 image, 2 parameters.
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+#extension GL_GOOGLE_include_directive : require
+layout(set = 0, binding = 0, std430) readonly buffer Src { uint d[]; } src;
+layout(set = 0, binding = 1) uniform writeonly uimage2DArray dst;
+#include "tile.glsl"
+void main() {
+	const uvec2 q = gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy;
+	if (q.x >= p.w || q.y >= p.h) return;
+	const uint a = Addr(q.x, q.y, p.slice), i = a >> 2;
+	uvec4 v = uvec4(src.d[i], 0u, 0u, 0u);
+	if (p.bits == 8u) v.x = v.x >> (a & 3u) * 8u & 0xffu;
+	else if (p.bits == 16u) v.x = v.x >> (a & 2u) * 8u & 0xffffu;
+	else if (p.bits >= 64u) {
+		v.y = src.d[i + 1u];
+		if (p.bits == 128u) v.z = src.d[i + 2u], v.w = src.d[i + 3u];
+	}
+	imageStore(dst, ivec3(q, 0), v);
+}

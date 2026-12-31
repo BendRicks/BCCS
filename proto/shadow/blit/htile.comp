@@ -1,0 +1,38 @@
+// The PS4's HTILE of a depth picture: a word per 8x8 pixels with the least and the greatest depth, which games read as
+// plain memory (occlusion culling, cheap down-sampling). Table slots: 0 depth image (raw bits), 1 the words, 2 parameters, 3 a sampler.
+// One thread per word. The address rules are those of AMD's addrlib (ComputeHtileAddrFromCoord, Sea Islands, 8 pipes).
+#version 460
+#extension GL_EXT_shader_image_load_formatted : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform utexture2DArray src;
+layout(set = 0, binding = 1, std430) writeonly buffer Dst { uint d[]; } dst;
+layout(set = 0, binding = 2, std430) readonly buffer Par {
+	uint w, h;              // tiles
+	uint pw, ph;            // pixels the picture has
+	uint pitch, flags, bpe; // tiles; 1 linear, 2 with stencil, 4 ZRANGE_PRECISION
+	uint at, words;         // first word of the slice, words of the buffer
+} p;
+layout(set = 0, binding = 3) uniform sampler near; // to the edge
+void main() {
+	const uvec2 t = gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy;
+	if (t.x >= p.w || t.y >= p.h) return;
+	float lo = 1.0, hi = 0.0;
+	const vec2 per = 1.0 / vec2(p.pw, p.ph);
+	for (uint i = 0u; i < 16u; i++) { // four pixels at a time, the point lies where they meet
+		const uvec4 v = textureGather(usampler2DArray(src, near), vec3(vec2(t * 8u + uvec2(i & 3u, i >> 2) * 2u + 1u) * per, 0.0));
+		const vec4 z = clamp(p.bpe == 2u ? vec4(v) / 65535.0 : uintBitsToFloat(v), 0.0, 1.0);
+		const vec2 a = min(z.xy, z.zw), b = max(z.xy, z.zw);
+		lo = min(lo, min(a.x, a.y)), hi = max(hi, max(b.x, b.y));
+	}
+	const uint zmin = uint(floor(lo * 16383.0)), zmax = uint(ceil(hi * 16383.0));
+	uint word = zmax << 18 | zmin << 4 | 15u;
+	if ((p.flags & 2u) != 0u) // base and how far the other end is, at most
+		word = ((p.flags & 4u) != 0u ? zmax : zmin) << 18 | (zmin == zmax ? 0u : 63u) << 12 | 0x3ffu;
+	const uint pipe = ((t.x ^ t.y ^ t.x >> 1) & 1u) | ((t.x >> 1 ^ t.y >> 1) & 1u) << 1 | ((t.x >> 2 ^ t.y >> 2) & 1u) << 2;
+	const bool lin = (p.flags & 1u) != 0u;
+	const uint mx = lin ? t.x : t.x & 63u, my = lin ? t.y : t.y & 63u;
+	uint e = (((my >> 2) * ((lin ? p.pitch : 64u) >> 2) + (mx >> 2)) << 1 & ~3u) | (t.x >> 1 & 1u) << 1 | ((t.x >> 1 ^ t.y) & 1u);
+	if (!lin) e += ((t.x >> 6) + (p.pitch + 63u) / 64u * (t.y >> 6)) * 512u;
+	const uint a = p.at + (((e >> 6) * 8u + pipe) << 6 | (e & 63u));
+	if (a < p.words) dst.d[a] = word;
+}

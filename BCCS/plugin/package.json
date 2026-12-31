@@ -1,0 +1,7 @@
+{
+  "name": "bccs-decky",
+  "version": "@VERSION@",
+  "description": "BC-250 Console Station: PS5 and PS4 games in the Steam library",
+  "type": "module",
+  "license": "GPL-2.0-only"
+}
