@@ -7,7 +7,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # Start from the pinned files so a newer hook replaces an older one cleanly.
 git -C "$SRC" checkout -- $(python3 "$HERE/bcps_cut.py" "$SRC" --files)
 git -C "$SRC" checkout -- src/shader_recompiler/ir/passes/dead_code_elimination_pass.cpp src/shader_recompiler/ir/passes/expression_elimination.h \
-    src/core/libraries/save_data src/core/libraries/audio/audioout.cpp src/core/libraries/net/net_util.cpp src/imgui/renderer/imgui_core.cpp src/shader_recompiler/backend/spirv/emit_spirv_image.cpp src/video_core/amdgpu/liverpool.h src/video_core/amdgpu/liverpool.cpp \
+    src/core/libraries/save_data src/core/libraries/audio/audioout.cpp src/core/libraries/net/net_util.cpp src/imgui/renderer/imgui_core.cpp src/imgui/renderer/imgui_impl_sdl3.cpp src/shader_recompiler/backend/spirv/emit_spirv_image.cpp src/video_core/amdgpu/liverpool.h src/video_core/amdgpu/liverpool.cpp \
     src/core/libraries/gnmdriver/gnmdriver.cpp src/core/kernel/address_space.cpp src/core/signals.cpp src/core/kernel/kernel.cpp src/core/kernel/kernel.h \
     src/input/input_handler.cpp src/core/kernel/self_patches.cpp src/core/libraries/kernel/threads/semaphore.cpp \
     src/core/libraries/kernel/threads/pthread.cpp src/shader_recompiler/ir/passes/resource_patching_pass.cpp src/shader_recompiler/runtime_info.h \

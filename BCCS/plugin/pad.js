@@ -1,21 +1,22 @@
-// --- BCCS: the pad of PS4 games in Steam ------------------------------------------------------------
-// Two things for the shortcuts of PS4 games. The sign Steam's shop has for "supports the DualShock 4" (category 56): the library's
-// filter knows them by it. And, only when switched on, a layout with the console's names of the buttons: it takes the place of Steam's
-// own layout "Gamepad" once per game and kind of pad, never of one the player chose; whoever goes back to Steam's keeps it.
-const setPadLayout = callable("set_pad_layout");
+// --- BCCS: the pad of PS4 and PS5 games in Steam ----------------------------------------------------
+// BCCS maps no buttons itself: that is Steam Input's. Two things help it. The sign Steam's shop has for "supports the DualShock 4"
+// (category 56) on PS4 games: the library's filter knows them by it. And a layout with the console's names of the buttons and a finger for
+// the touch pad: it takes the place of Steam's own layout "Gamepad" once per game and kind of pad, never of one the player chose; whoever
+// goes back to Steam's keeps it.
 const getPad = callable("get_pad");
 const PAD_SIGN = 56;
 const PAD_DONE = "bccs-pad-layouts";
 const STEAMS_LAYOUT = /^template:\/\/(controller_\w+)_gamepad_joystick\.vdf$/;
 const OUR_LAYOUT = /^template:\/\/controller_\w+_bccs_ps4\.vdf$/;
 let padGames = [];
-let padKinds = null; // the kinds of pads there is a layout of ours for; null: switched off
+let padKinds = []; // the kinds of pads there is a layout of ours for
 const signed = new Set();
 const padSetUp = (s) => {
-    padGames = ready(s).filter((g) => g.platform === "PS4" && g.appid).map((g) => g.appid);
-    padKinds = s.pad_layout;
+    const games = ready(s).filter((g) => g.appid);
+    padGames = games.map((g) => g.appid);
+    padKinds = s.pad_layout ?? [];
     try {
-        const now = new Set(padGames.map((id) => appStore()?.GetAppOverviewByAppID(id)).filter(Boolean));
+        const now = new Set(games.filter((g) => g.platform === "PS4").map((g) => appStore()?.GetAppOverviewByAppID(g.appid)).filter(Boolean));
         for (const o of signed)
             if (!now.has(o))
                 unsign(o);
@@ -48,18 +49,12 @@ const padLayouts = () => padWork = padWork.then(lookAtLayouts).catch((e) => cons
 async function lookAtLayouts() {
     const input = SteamClient.Input;
     const done = padDone();
-    if (!input?.GetConfigForAppAndController || !input.SetSelectedConfigForApp || (!padKinds && !done.size))
+    if (!input?.GetConfigForAppAndController || !input.SetSelectedConfigForApp || !padKinds.length)
         return;
     const pad = activePad;
     const url = async (appid) => (await input.GetConfigForAppAndController(appid, pad))?.URL ?? ""; // empty without a pad
     for (const appid of padGames) {
-        const now = await url(appid);
-        if (!padKinds) {
-            if (OUR_LAYOUT.test(now))
-                await input.ClearSelectedConfigForApp(appid, pad, 1);
-            continue;
-        }
-        const kind = STEAMS_LAYOUT.exec(now)?.[1];
+        const kind = STEAMS_LAYOUT.exec(await url(appid))?.[1];
         const mark = `${appid}:${kind}`;
         if (!kind || done.has(mark) || !padKinds.includes(kind))
             continue;
@@ -89,33 +84,15 @@ function watchPads() {
             unsign(o);
     };
 }
-// In the side panel, one for all PS4 games.
-function PadRow({ state, busy }) {
-    const [on, setOn] = SP_REACT.useState(!!state.pad_layout);
-    return SP_JSX.jsx(DFL.ToggleField, { label: "Button names of the PS4 in Steam", description: "Steam's controller page of a PS4 game shows Cross, Circle, Touch pad... instead of A, B, View. The buttons do the same as before, and a layout you chose yourself stays", checked: on, disabled: !!busy, onChange: async (want) => {
-            setOn(want);
-            if (!want) { // the games first, while Steam still finds the layout; pads that come later are looked at when they do
-                padKinds = null;
-                await padLayouts();
-            }
-            const r = await setPadLayout(want);
-            if (!r.ok) {
-                setOn(!want);
-                return toast(r.log || "failed", "Controller");
-            }
-            if (want)
-                localStorage.setItem(PAD_DONE, "[]");
-            padKinds = r.kinds;
-            await padLayouts();
-        } });
-}
 // On the game's page: which button is which, out of the layout in use.
-const PAD_FROM = { steam: "Steam's own layout", ours: "The layout with the PS4's names", own: "Your own layout" };
-function PadField({ titleId }) {
+const PAD_FROM = { steam: "Steam's own layout", ours: "The layout that comes with BCCS", own: "Your own layout" };
+const PAD_MADE = { PS4: "Made for a DualShock 4", PS5: "Made for a DualSense" };
+function PadField({ game }) {
     const [pad, setPad] = SP_REACT.useState(null);
-    SP_REACT.useEffect(() => { getPad(titleId).then(setPad).catch(() => { }); }, [titleId]);
+    SP_REACT.useEffect(() => { getPad(game.title_id).then(setPad).catch(() => { }); }, [game.title_id]);
     if (!pad?.buttons)
         return null;
     const list = Object.entries(pad.buttons).map(([console, own]) => `${console} = ${own.join(" or ")}`).join(" · ");
-    return SP_JSX.jsx(DFL.Field, { label: "Buttons", description: `${list}. ${PAD_FROM[pad.from]}; change it with the controller button on the game's page in Steam. The touch pad's button held with the right stick is a finger on the touch pad`, focusable: true });
+    const without = game.platform !== "PS5" || game.steam === "keep" ? "" : game.steam === "unload" ? ". Not while Steam is unloaded, as chosen above: then the buttons are plain ones" : ". Not when Steam is unloaded for the game's memory: then the buttons are plain ones";
+    return SP_JSX.jsx(DFL.Field, { label: `${PAD_MADE[game.platform]}, any gamepad works`, description: `${list}. ${PAD_FROM[pad.from]}. Change it in Steam Input: the controller button on the game's page in Steam${without}`, focusable: true });
 }

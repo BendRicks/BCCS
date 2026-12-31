@@ -70,7 +70,7 @@ const backend = {
     get_steam_games: () => structuredClone(real.steam), set_steam_helix: (f, on) => { const g = real.steam.games.find((x) => x.folder === f); g.on = on; return structuredClone(real.steam); },
     set_steam_fg: (f, n) => { const g = real.steam.games.find((x) => x.folder === f); g.fg = n; return structuredClone(real.steam); },
     get_patches: () => ({ state: "none", mods: [], others: [], credits: [] }), get_art: () => ({ icon: "", pic: "" }), get_cached_art: () => ({ capsule: "C", hero: "H", wide: "W" }),
-    get_pad: () => structuredClone(real.pad), set_pad_layout: (on) => { state.pad_layout = on ? ["controller_xboxone"] : null; return { ok: true, kinds: state.pad_layout }; },
+    get_pad: () => structuredClone(real.pad),
     set_game: (id, appid, keep, path) => { const g = state.games.find((x) => x.title_id === id); if (g) { g.appid = appid; g.shortcut_path = path; } else delete state.gone[id]; return { ok: true }; },
 };
 globalThis.window = globalThis;
@@ -315,26 +315,21 @@ const sign = (id) => [28, 56, 1].map((c) => shortcuts.get(id).BHasStoreCategory(
 same("the sign is on PS4 games only", [sign(ps4Id), sign(ps5Id), sign(7)], ["true,true,false", "true,false,false", "true,false,false"]);
 const plug = async (kind) => { pads.kind = kind; pads.changed({ nActiveController: 0 }); await new Promise((r) => realTimeout(r, 20)); };
 await plug("controller_xboxone");
-same("the layout is not chosen by itself", [pads.asked, pads.chosen.size], [0, 0]);
-const PAD = "Button names of the PS4 in Steam", OURS = "template://controller_xboxone_bccs_ps4.vdf";
-const flip = async (on) => { await row(await open(plugin.content), PAD).props.onChange(on); };
-ok("its switch is off at first", row(await open(plugin.content), PAD).props.checked === false);
-await flip(true);
-same("switched on: PS4 games get it, others not", [...pads.chosen], [[ps4Id, OURS]]);
+const OURS = "template://controller_xboxone_bccs_ps4.vdf";
+same("no layout of ours at hand: Steam's own", [pads.asked, pads.chosen.size], [0, 0]);
+state.pad_layout = ["controller_xboxone"]; await sync();
+same("PS4 and PS5 games start from the layout with a touch pad, others do not", [...pads.chosen].sort(), [[ps4Id, OURS], [ps5Id, OURS]].sort());
 pads.chosen.delete(ps4Id); await plug("controller_xboxone"); await sync();
-same("whoever goes back to Steam's keeps it", pads.chosen.size, 0);
-await plug("controller_mobile_touch"); same("a pad without a layout of ours: Steam's", pads.chosen.size, 0);
-await plug(""); await flip(false); pads.kind = "controller_xboxone"; pads.chosen.set(ps4Id, "autosave://mine"); await flip(true);
-same("the player's own layout stays", [...pads.chosen], [[ps4Id, "autosave://mine"]]);
-await flip(false); same("also when it is switched off", [...pads.chosen], [[ps4Id, "autosave://mine"]]);
-pads.chosen.clear(); await flip(true); same("on again", [...pads.chosen], [[ps4Id, OURS]]);
-await flip(false); same("switched off: Steam's own again", pads.chosen.size, 0);
-pads.known = false; pads.asked = 0; await flip(true); await sync();
-same("Steam does not take it: asked once, and its own stays", [pads.asked, pads.chosen.size], [1, 0]);
-await flip(false);
+same("whoever goes back to Steam's keeps it", [...pads.chosen], [[ps5Id, OURS]]);
+await plug("controller_mobile_touch"); pads.chosen.clear(); await sync(); same("a pad without a layout of ours: Steam's", pads.chosen.size, 0);
+storage.delete("bccs-pad-layouts"); pads.kind = ""; pads.chosen.set(ps4Id, "autosave://mine"); await plug("controller_xboxone");
+same("the player's own layout stays", pads.chosen.get(ps4Id), "autosave://mine");
+storage.delete("bccs-pad-layouts"); pads.chosen.clear(); pads.known = false; pads.asked = 0; await sync(); await sync();
+same("Steam does not take it: asked once for each, and its own stays", [pads.asked, pads.chosen.size], [2, 0]);
 game = { ...blood, ...realGame("PS4"), ...real.ps4, addons_known: true };
 tree = await open(steamTabs(ps4Id).tabs.at(-1).content);
-ok("the page lists the buttons", row(tree, "Buttons").props.description.startsWith("Cross = A · Circle = B · ") && row(tree, "Buttons").props.description.includes("Touch pad = View"));
+const PAD = "Made for a DualShock 4, any gamepad works";
+ok("the page lists the buttons", row(tree, PAD).props.description.startsWith("Cross = A · Circle = B · ") && row(tree, PAD).props.description.includes("Touch pad = View"));
 
 const drawn = [GameMenu.prototype.render, Manager.prototype.CreateContextMenuInstance];
 plugin.onDismount();

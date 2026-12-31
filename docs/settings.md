@@ -30,27 +30,36 @@ Some games wait inside their own code, and their 30 fps cap cannot be lifted fro
 
 ## Gamepad
 
-Every pad that works in Steam works here, together with its Steam Input layout, back buttons and gyro. The game's page lists the buttons as they are mapped right now.
+BCCS has no button settings of its own. Everything is set in **Steam Input**: open the game's page in Steam and press the controller button. Any pad that works in Steam works here. The BCCS tab lists the buttons as they are mapped right now.
 
-| PS4 | Xbox | PS4 | Xbox |
+| Console | Xbox | Console | Xbox |
 |---|---|---|---|
 | Cross | A | L1, R1 | LB, RB |
 | Circle | B | L2, R2 | LT, RT |
 | Square | X | L3, R3 | press the sticks |
 | Triangle | Y | Options | Menu |
+| Press the touch pad | View | | |
 
-A pad without a touch pad gets one on the **View** button:
+### Touch pad
 
-| Press | Touch pad |
+Steam Input can send a game Xbox buttons, keys and a mouse, but no touch pad. So the game takes the mouse for a finger:
+
+| Steam Input sends | On the touch pad |
 |---|---|
-| View, short | click |
-| View, held | held down |
-| View + right stick | swipe |
-| View + press the right stick (PS4) | the stick stays a finger until you press again |
+| Left mouse button | finger down |
+| Mouse movement while it is held | finger moves |
+| Right mouse button | press the pad where the finger is |
+| View (Select) | press the pad in the middle |
 
-In PS5 games the Guide button, or View + Menu, opens KytyPS5-Native's menu.
+BCCS adds a layout called **PS4 or PS5 game (BCCS)** to Steam's templates and picks it for a game that still has Steam's default one. It names the buttons as the console does. Tap View to press the touch pad, hold View and move the right stick to swipe. On a DualShock 4 or DualSense the pad's own touch pad does that.
 
-**Button names of the PS4 in Steam** (BCCS > PS4) makes Steam's layout page say Cross, Circle and Touch pad instead of A, B and View.
+Change or delete any of it in Steam Input. If you pick another layout, BCCS leaves it alone.
+
+### Good to know
+
+- With Steam Input turned off for a game, a DualShock 4 or DualSense talks to the game directly. This is untested
+- In PS5 games that run with Steam unloaded there is no Steam Input: buttons are as in the first table, and there is no swipe
+- F10 opens KytyPS5-Native's menu in PS5 games. The Guide button does too, but only while Steam is unloaded
 
 ## Mods
 

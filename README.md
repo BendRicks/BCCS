@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.15.0-3b82f6" alt="Download 1.15.0"></a>
+  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.16.0-3b82f6" alt="Download 1.16.0"></a>
   <img src="https://img.shields.io/badge/SteamOS-Decky%20plugin-1a9fff?logo=steamdeck&logoColor=white" alt="SteamOS, Decky plugin">
   <img src="https://img.shields.io/badge/GPU-gfx1013-ed1c24?logo=amd&logoColor=white" alt="GPU gfx1013">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-7c3aed" alt="License: GPL-2.0"></a>
@@ -26,7 +26,7 @@ PS4 games run on **BCPS**, our own renderer. It translates the console's shaders
 - **Upscaling:** FSR 1 is built in, and [HelixSR](https://github.com/lonewolf0622/HelixSR) (FSR 4) installs with one button
 - **Frame generation** for PS4 games: a quarter, a third or half of the frames are generated, up to 60 fps
 - **Frame rate unlock:** games capped at 30 fps can run at up to 60, or at a lower limit for a quieter console
-- **Any gamepad Steam knows,** with Steam Input layouts. Pads without a touch pad get one on View + right stick
+- **Any gamepad Steam knows.** All controls live in Steam Input, and a ready layout covers the console's touch pad
 - **Mods:** put them into `GAME-mods` next to the game and the game's own files stay untouched
 - **For your Steam games too:** HelixSR per game, and a graphics driver with mesh shaders for titles that refuse to start without them
 
@@ -68,7 +68,7 @@ On PS5, The Last of Us Part II Remastered runs at 60 fps through its first level
 
 You need a BC-250 with SteamOS and [Decky Loader](https://decky.xyz).
 
-1. Download `BCCS-1.15.0.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
+1. Download `BCCS-1.16.0.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
 2. Decky settings > General > turn on **Developer mode**
 3. Decky settings > Developer > **Install Plugin from ZIP File**
 4. Open BCCS and wait a minute while it unpacks. Press **Install HelixSR** if you want FSR 4 and frame generation
@@ -121,7 +121,7 @@ It adds a little input lag, needs HelixSR installed, and expects a 60 Hz screen.
 - Shaders are translated the first time they appear, so the first minutes of a new game stutter. The result is cached
 - Horizon Zero Dawn drops to 40-50 fps where thousands of objects are in view. The CPU is the limit there
 - PS5 games: no HDR, HelixSR or frame generation yet
-- DualShock 4 and DualSense work as Xbox pads through Steam Input. Their own touch pad and gyro are untested
+- The console's motion sensor can't be reached through Steam Input. DualShock 4 and DualSense are untested
 - Developed and tested on a single board. Back up saves you care about
 
 ## Documentation

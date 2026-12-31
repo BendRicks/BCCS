@@ -1,18 +1,23 @@
-"""The pad of a PS4 game in Steam: which button of the pad in hand is which of the console's (for the card), and a layout that calls
-them by the console's names. Steam's virtual pad is an Xbox one; the layer takes that for the console's pad: A is the cross, View the
-touch pad (a tap presses it, View with the right stick is a finger on it), Menu is Options."""
+"""The pad of a PS4 or PS5 game in Steam. BCCS maps nothing by itself: all of it is Steam Input's, and this is a layout to start from there.
+Steam's virtual pad is an Xbox one, and the game takes it one to one for the console's: A is the cross, Menu is Options, View is a press of the
+touch pad. A finger on the touch pad is the mouse: its left button puts the finger down, moving moves it, the right button presses the pad.
+The layout names every button as the console does and brings a way to swipe; each of them can be moved elsewhere or deleted in Steam Input."""
 import glob, os, re
 
 # What Steam gives the game -> the console's button.
 CONSOLE = {"a": "Cross", "b": "Circle", "x": "Square", "y": "Triangle", "shoulder_left": "L1", "shoulder_right": "R1", "trigger_left": "L2",
            "trigger_right": "R2", "joystick_left": "L3", "joystick_right": "R3", "start": "Options", "select": "Touch pad",
            "dpad_up": "Up", "dpad_down": "Down", "dpad_left": "Left", "dpad_right": "Right"}
+FINGER = "Finger on the touch pad"
+MOUSE = {"left": FINGER, "right": CONSOLE["select"]}
+HOLD = 200  # ms: shorter is a press of the touch pad, longer a finger on it
 OURS = "_bccs_ps4.vdf"
 BASE = "_gamepad_joystick.vdf"  # Steam's own layout "Gamepad", which a shortcut gets when nobody has chosen one
 XBOX = {"button_a": "A", "button_b": "B", "button_x": "X", "button_y": "Y", "left_bumper": "LB", "right_bumper": "RB", "button_menu": "View",
         "button_escape": "Menu", "left_trigger": "LT", "right_trigger": "RT", "joystick": "Left stick pressed", "right_joystick": "Right stick pressed",
         "button_back_left": "Left paddle", "button_back_right": "Right paddle", "button_back_left_upper": "Upper left paddle",
-        "button_back_right_upper": "Upper right paddle", "left_trackpad": "Left half of the touch pad", "right_trackpad": "Right half of the touch pad"}
+        "button_back_right_upper": "Upper right paddle", "left_trackpad": "Left half of the touch pad", "right_trackpad": "Right half of the touch pad",
+        "center_trackpad": "Touch pad"}
 SONY = {**XBOX, "button_a": "Cross", "button_b": "Circle", "button_x": "Square", "button_y": "Triangle", "left_bumper": "L1", "right_bumper": "R1",
         "button_menu": "Share or Create", "button_escape": "Options", "left_trigger": "L2", "right_trigger": "R2", "joystick": "L3", "right_joystick": "R3"}
 SWITCH = {**XBOX, "button_a": "B", "button_b": "A", "button_x": "Y", "button_y": "X", "left_bumper": "L", "right_bumper": "R", "button_menu": "Minus",
@@ -85,11 +90,13 @@ def buttons(root):
             for way, binding in _bindings(body):
                 if way.lower() == "soft_press":
                     continue  # a touch on the way to the press
-                m = re.match(r"xinput_button\s+(\w+)", binding, re.I)
-                gives = CONSOLE.get(m[1].lower()) if m else None
+                m = re.match(r"(xinput|mouse)_button\s+(\w+)", binding, re.I)
+                gives = (CONSOLE if m[1].lower() == "xinput" else MOUSE).get(m[2].lower()) if m else None
                 if not gives or part == "dpad" or name.startswith("dpad_"):
                     continue
                 own = names.get(name) or names.get(part) or name
+                if name == "touch":
+                    own += ", touched"
                 if way.lower() != "full_press":
                     own += {"long_press": ", held", "double_press": ", twice"}.get(way.lower(), f" ({way.replace('_', ' ').lower()})")
                 if own not in out.setdefault(gives, []):
@@ -108,37 +115,68 @@ def NAMES(kind):
     return SONY if re.search(r"ps[345]", kind) else SWITCH if "switch" in kind else XBOX
 
 
+def _press(binding, name, more=(), **settings):
+    """One way of pressing: what it gives, by its name."""
+    return [("bindings", [("binding", f"{binding}, {name}, , "), *(("binding", b) for b in more)])] + ([("settings", [*settings.items()])] if settings else [])
+
+
 def ours(base):
-    """Our layout out of Steam's own one for the same kind of pad: every button carries the console's name, and a press of a touch pad is
-    a press of the console's. The rest, sticks and back paddles, is as Steam has it."""
+    """Our layout out of Steam's own one for the same kind of pad: every button carries the console's name, and there is a finger for the touch
+    pad. A pad that has one uses it; on others View held makes the right stick the finger. The rest, sticks and back paddles, is as Steam has it."""
     tree = parse(base)
     root = get(tree, "controller_mappings")
-    pads = {g for g, part in _sources(root).items() if part in ("left_trackpad", "right_trackpad")}
-    sony = NAMES(str(get(root, "controller_type", ""))) is SONY
+    sources = _sources(root)
+    sony = re.search(r"ps[45]", str(get(root, "controller_type", "")))  # with a touch pad of its own
+    finger = str(1 + max((int(get(v, "id")) for k, v in root if k.lower() == "group"), default=0))
 
-    def named(node, pad):
+    def named(node):
         out = []
         for k, v in node:
             if isinstance(v, list):
-                v = named(v, pad)
+                v = named(v)
             elif k.lower() == "binding":
                 m = re.fullmatch(r"xinput_button\s+(\w+)[\s,]*", v, re.I)
                 if m and m[1].lower() in CONSOLE:
-                    to = "select" if pad and sony and m[1].lower() in ("start", "select") else m[1]
-                    v = f"xinput_button {to}, {CONSOLE[to.lower()]}, , "
+                    v = f"xinput_button {m[1]}, {CONSOLE[m[1].lower()]}, , "
             out.append((k, v))
         return out
-    new = []
+
+    def view(node):
+        """View: a tap is the press, held the right stick is a finger that is down."""
+        ways = [("Full_Press", _press("xinput_button select", CONSOLE["select"])),
+                ("Long_Press", _press("mouse_button LEFT", FINGER, [f"mode_shift right_joystick {finger}"], long_press_time=str(HOLD)))]
+        return [(k, [(a, ways if a.lower() == "activators" else b) for a, b in v] if k.lower() == "button_menu" else v) for k, v in node]
+
+    def used(node):
+        """What stands for which part of the pad: the touch pad as a whole in place of its halves, or the stick's other use."""
+        if not sony:
+            return node + [(finger, "right_joystick active modeshift")]
+        return [(g, re.sub(r"\bactive\b", "inactive", v) if v.split()[0] in ("left_trackpad", "right_trackpad") else v) for g, v in node] + [(finger, "center_trackpad active")]
+
+    if not sony and "right_joystick" not in sources.values():
+        raise ValueError("no right stick")
+    new, last = [], 0
     for k, v in root:
         if k.lower() == "group":
-            v = named(v, get(v, "id") in pads)
+            v = named(v)
+            if not sony and sources.get(get(v, "id")) == "switch":
+                v = [(a, view(b) if a.lower() == "inputs" else b) for a, b in v]
+            last = len(new) + 1
+        elif k.lower() == "preset":
+            v = [(a, used(b) if a.lower() == "group_source_bindings" else b) for a, b in v]
         elif k.lower() == "title":
-            v = "PS4 game (BCCS)"
+            v = "PS4 or PS5 game (BCCS)"
         elif k.lower() == "description":
-            v = "The buttons by the names they have on the PS4. Tap View for the touch pad, View with the right stick for a finger on it"
+            v = "The buttons by the names they have on the console. " + (
+                "The touch pad is the console's: a finger on it, and its press" if sony else
+                "Tap View to press the touch pad; hold View and move the right stick to swipe on it. For another button: right mouse button is the press, left mouse button the finger, a stick or trackpad as a mouse moves it")
         elif k.lower() in ("localization", "game"):
             continue
         new.append((k, v))
+    new.insert(last, ("group", [("id", finger)] + (
+        [("mode", "absolute_mouse"), ("inputs", [("click", [("activators", [("Full_Press", _press("xinput_button select", CONSOLE["select"]))])]),
+                                                 ("touch", [("activators", [("Full_Press", _press("mouse_button LEFT", FINGER))])])])] if sony else
+        [("mode", "joystick_mouse"), ("inputs", [])])))
     return text([("controller_mappings", new)])
 
 
@@ -217,7 +255,7 @@ def in_use(steam, name):
                     whose = "ours" if what.endswith(OURS) else "steam" if what.endswith(BASE) else "own"
                     if whose != "own":  # the back paddles repeat other buttons there: news only in the player's own layout
                         got = {k: [n for n in v if "paddle" not in n] or v for k, v in got.items()}
-                    return {"from": whose, "buttons": {k: got[k] for k in CONSOLE.values() if k in got}}
+                    return {"from": whose, "buttons": {k: got[k] for k in (*CONSOLE.values(), FINGER) if k in got}}
             except (OSError, ValueError, TypeError):
                 continue
     return {"from": "steam", "buttons": PLAIN}

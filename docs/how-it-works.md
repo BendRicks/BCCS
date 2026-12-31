@@ -30,7 +30,7 @@ Frame generation works the same way with AMD's FSR 3.1 library. Interpolation te
 
 ## PS5 games
 
-The BC-250 has the PS5's own GPU generation, so KytyPS5-Native runs a game's shaders and most of its command buffers as they are. Our patches add queue and synchronization fixes, a frame rate limit and touch pad emulation, and replace the Vulkan presenter with the same output path the PS4 games use. They are in [BCCS/kyty](../BCCS/kyty).
+The BC-250 has the PS5's own GPU generation, so KytyPS5-Native runs a game's shaders and most of its command buffers as they are. Our patches add queue and synchronization fixes, a frame rate limit and a touch pad driven by the mouse, and replace the Vulkan presenter with the same output path the PS4 games use. They are in [BCCS/kyty](../BCCS/kyty).
 
 ## Source tree
 

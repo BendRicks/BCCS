@@ -38,7 +38,7 @@
    array picture went to the wrong slice; V_MAD_U64_U32 put its carry in VCC whatever register it names. Atomics of 64 bits in
    buffers were add, min and max only, and shared memory had no exchange.
 
-17. A pad without a touch pad has one by its View button and right stick (native/bcps_pad.h).
+17. The mouse is a finger on the touch pad, so that Steam Input can give one to any pad (native/bcps_pad_sdl.h).
 
 15. A descriptor that cannot be a picture or buffer (left-overs in places the shader does not use) is an empty one.
 
@@ -2949,19 +2949,19 @@ edit("core/libraries/ajm/ajm_batch.cpp",
         const auto sideband_flags = job_flags->sideband_flags;
         if (True(sideband_flags & AjmJobSidebandFlags::Stream)"""))
 
-# 17. The touch pad of pads that have none.
+# 17. The mouse is a finger on the touch pad; its arrow is not to be seen in a game of a console.
 edit("sdl_window.cpp",
      ("static Uint32 SDLCALL PollController(void* userdata, SDL_TimerID timer_id, Uint32 interval) {\n"
       "    auto* controller = reinterpret_cast<Input::GameController*>(userdata);\n",
       "} // namespace Frontend\n#include \"video_core/renderer_native/bcps_pad_sdl.h\"\nnamespace Frontend {\n\n"
       "static Uint32 SDLCALL PollController(void* userdata, SDL_TimerID timer_id, Uint32 interval) {\n"
-      "    auto* controller = reinterpret_cast<Input::GameController*>(userdata);\n"
-      "    StickPadPoll(controller);\n"),
-     ("    case SDL_EVENT_GAMEPAD_REMOVED:\n", "    case SDL_EVENT_GAMEPAD_REMOVED:\n        StickPadsGone();\n"),
-     ("void WindowSDL::InitTimers() {\n", "void WindowSDL::InitTimers() {\n    TestPad();\n"),
-     ("void WindowSDL::OnGamepadEvent(const SDL_Event* event) {\n",
-      "void WindowSDL::OnGamepadEvent(const SDL_Event* event) {\n"
-      "    SDL_Event changed = *event;\n    if (StickPadEvent(controllers, changed)) {\n        return;\n    }\n    event = &changed;\n"))
+      "    auto* controller = reinterpret_cast<Input::GameController*>(userdata);\n"),
+     ("    case SDL_EVENT_MOUSE_BUTTON_DOWN:\n    case SDL_EVENT_MOUSE_BUTTON_UP:\n    case SDL_EVENT_MOUSE_WHEEL:\n",
+      "    case SDL_EVENT_MOUSE_MOTION:\n        MouseFinger(controllers[0], window, event);\n        break;\n"
+      "    case SDL_EVENT_MOUSE_BUTTON_DOWN:\n    case SDL_EVENT_MOUSE_BUTTON_UP:\n        MouseFinger(controllers[0], window, event);\n        [[fallthrough]];\n    case SDL_EVENT_MOUSE_WHEEL:\n"),
+     ("void WindowSDL::InitTimers() {\n", "void WindowSDL::InitTimers() {\n    TestPad(window);\n"))
+edit("imgui/renderer/imgui_impl_sdl3.cpp",
+     ("        cursorState == HideCursorState::Always) {", "        cursorState != HideCursorState::Never) {"))
 
 # 28. One program, textures that are not there. A shader with many layers (Horizon's ground: eleven, 122 textures) reads volume textures; a layer that this
 # piece of the world does not use gets a small flat stand-in of 1x1 or 4x4 texels, and the console does not care what kind a T# names. The recompiler wrote

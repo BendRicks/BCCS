@@ -513,8 +513,8 @@ def _install_driver():
 
 
 def _pad_layouts():
-    """The kinds of pads that have our layout; None: switched off. Put in again each time: Steam's updates clean that folder."""
-    return pad_layout.install(STEAM_DIR, _write_user) if kyty._load().get("pad_layout") else None
+    """The kinds of pads that have our layout for Steam Input. Put in again each time: Steam's updates clean that folder."""
+    return pad_layout.install(STEAM_DIR, _write_user)
 
 
 def _run_dir():
@@ -877,29 +877,8 @@ class Plugin(kyty.Plugin):
 
     async def get_pad(self, title_id):
         """Which button of the pad in hand is which of the console's, in the layout Steam has for this game."""
-        g = await self._ps4_game(title_id)
-        return await asyncio.to_thread(pad_layout.in_use, STEAM_DIR, f"{g['name']} (PS4)") if g else {}
-
-    async def set_pad_layout(self, on):
-        """The layout with the console's names of the buttons, for all PS4 games."""
-        def work():
-            s = kyty._load()
-            s["pad_layout"] = bool(on)
-            kyty._save(s)
-            if on:
-                kinds = _pad_layouts()
-                if not kinds:
-                    s["pad_layout"] = False
-                    kyty._save(s)
-                    return {"ok": False, "log": "Steam's own layouts were not found", "kinds": None}
-                return {"ok": True, "kinds": kinds}
-            pad_layout.remove(STEAM_DIR)
-            return {"ok": True, "kinds": None}
-        try:
-            return await asyncio.to_thread(work)
-        except OSError as e:
-            decky.logger.exception("the pad's layouts")
-            return {"ok": False, "log": str(e), "kinds": None}
+        g = await self.get_game(title_id)
+        return await asyncio.to_thread(pad_layout.in_use, STEAM_DIR, f"{g['name']} ({g['platform']})") if g else {}
 
     async def get_art(self, path):
         if not await asyncio.to_thread(ps4.info, path):

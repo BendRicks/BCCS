@@ -219,33 +219,40 @@ async def test():
        and (await p.get_game("CUSA03173"))["lang"] == "polish" and not (await p.set_ps4_setting("CUSA03173", "lang", "klingon"))["ok"])
     pads = f"{home}/.local/share/Steam/controller_base/templates"
     part = lambda n, name, b, way="Full_Press": f'"group"\n{{\n"id" "{n}"\n"inputs"\n{{\n"{name}"\n{{\n"activators"\n{{\n"{way}"\n{{\n"bindings"\n{{\n"binding" "xinput_button {b}, , "\n}}\n}}\n}}\n}}\n}}\n}}\n'
-    layout = lambda kind, a="A": (f'"controller_mappings"\n{{\n"version" "3"\n"title" "#Title"\n"controller_type" "{kind}"\n' + part(0, "button_a", a) + part(1, "click", "START") + part(2, "button_escape", "START")
-        + '"preset"\n{\n"id" "0"\n"group_source_bindings"\n{\n"0" "button_diamond active"\n"1" "left_trackpad active"\n"2" "switch active"\n}\n}\n}\n').encode()
-    r = await p.set_pad_layout(True)
-    ok("no layout where Steam has none", not r["ok"] and (await p.get_state())["pad_layout"] is None)
+    layout = lambda kind, a="A": (f'"controller_mappings"\n{{\n"version" "3"\n"title" "#Title"\n"controller_type" "{kind}"\n' + part(0, "button_a", a) + part(1, "click", "START") + part(2, "button_menu", "SELECT") + part(3, "click", "JOYSTICK_RIGHT")
+        + '"preset"\n{\n"id" "0"\n"group_source_bindings"\n{\n"0" "button_diamond active"\n"1" "left_trackpad active"\n"2" "switch active"\n"3" "right_joystick active"\n}\n}\n}\n').encode()
+    ok("no layout where Steam has none", (await p.get_state())["pad_layout"] == [])
     for kind in ("controller_ps4", "controller_xboxone", "controller_mobile_touch"):
         put(f"{pads}/{kind}_gamepad_joystick.vdf", layout(kind))
     put(f"{pads}/controller_ps5_gamepad_joystick.vdf", b'"controller_mappings"\n{\n"cut')
     plain = await p.get_pad("CUSA03173")
     ok("the pad: Steam's own layout when nobody chose one", plain["from"] == "steam" and plain["buttons"]["Cross"] == ["A"] and plain["buttons"]["Touch pad"] == ["View"])
     ok("no pad's list for a game that is not there", await p.get_pad("CUSA99999") == {})
-    r = await p.set_pad_layout(True)
-    ok(f"our layout for the pads that Steam has a readable one for: {r}", r == {"ok": True, "kinds": ["controller_ps4", "controller_xboxone"]} and (await p.get_state())["pad_layout"] == r["kinds"])
+    kinds = (await p.get_state())["pad_layout"]
+    ok(f"our layout for the pads that Steam has a readable one for: {kinds}", kinds == ["controller_ps4", "controller_xboxone"])
     sony, xbox = (open(f"{pads}/controller_{n}_bccs_ps4.vdf").read() for n in ("ps4", "xboxone"))
-    ok("with the console's names", "xinput_button A, Cross, , " in sony and "xinput_button START, Options, , " in sony and "PS4 game (BCCS)" in xbox)
-    ok("a press of a Sony pad's touch pad is the console's", sony.count("xinput_button select, Touch pad, , ") == 1 and "Touch pad" not in xbox)
+    ok("with the console's names", "xinput_button A, Cross, , " in sony and "xinput_button START, Options, , " in sony and "PS4 or PS5 game (BCCS)" in xbox)
+    tree = {n: main.pad_layout.get(main.pad_layout.parse(t), "controller_mappings") for n, t in (("sony", sony), ("xbox", xbox))}
+    use = {n: dict(main.pad_layout.get(main.pad_layout.get(t, "preset"), "group_source_bindings")) for n, t in tree.items()}
+    ok(f"a Sony pad's touch pad is the console's, as a whole: {use['sony']}", use["sony"] == {"0": "button_diamond active", "1": "left_trackpad inactive", "2": "switch active", "3": "right_joystick active", "4": "center_trackpad active"}
+       and "mode_shift" not in sony and "mouse_button LEFT, Finger on the touch pad, , " in sony)
+    group = {main.pad_layout.get(v, "id"): v for k, v in tree["xbox"] if k == "group"}
+    view = dict(main.pad_layout.get(main.pad_layout.get(main.pad_layout.get(group["2"], "inputs"), "button_menu"), "activators"))
+    ok(f"another pad: View is the press, held it makes the right stick the finger: {view}", use["xbox"]["4"] == "right_joystick active modeshift" and main.pad_layout.get(group["4"], "mode") == "joystick_mouse"
+       and view["Full_Press"] == [("bindings", [("binding", "xinput_button select, Touch pad, , ")])]
+       and view["Long_Press"] == [("bindings", [("binding", "mouse_button LEFT, Finger on the touch pad, , "), ("binding", "mode_shift right_joystick 4")]), ("settings", [("long_press_time", "200")])])
     os.remove(f"{pads}/controller_ps4_bccs_ps4.vdf")
-    ok("Steam's update took it: it is back", (await p.get_state())["pad_layout"] == r["kinds"] and os.path.exists(f"{pads}/controller_ps4_bccs_ps4.vdf"))
+    ok("Steam's update took it: it is back", (await p.get_state())["pad_layout"] == kinds and os.path.exists(f"{pads}/controller_ps4_bccs_ps4.vdf"))
     configs = f"{home}/.local/share/Steam/steamapps/common/Steam Controller Configs/1/config"
     name = f'{(await p.get_game("CUSA03173"))["name"]} (PS4)'
     put(f"{configs}/configset_controller_xboxone.vdf", f'"controller_config"\n{{\n"{name.lower()}"\n{{\n"template" "controller_xboxone_bccs_ps4.vdf"\n}}\n}}\n'.encode())
-    ok("the pad: ours in use", (await p.get_pad("CUSA03173")) == {"from": "ours", "buttons": {"Cross": ["A"], "Options": ["Left half of the touch pad", "Menu"]}})
+    ok("the pad: ours in use", (await p.get_pad("CUSA03173")) == {"from": "ours", "buttons": {"Cross": ["A"], "R3": ["Right stick pressed"], "Options": ["Left half of the touch pad"], "Touch pad": ["View"], "Finger on the touch pad": ["View, held"]}})
     put(f"{configs}/configset_controller_xboxone.vdf", f'"controller_config"\n{{\n"{name.lower()}"\n{{\n"autosave" "1"\n}}\n}}\n'.encode())
     put(f"{configs}/{name.lower()}/controller_xboxone.vdf", layout("controller_xboxone", "B"))
     r = await p.get_pad("CUSA03173")
     ok(f"the pad: the player's own, changed: {r}", r["from"] == "own" and r["buttons"]["Circle"] == ["A"] and "Cross" not in r["buttons"])
-    ok("switched off: Steam's files as they were", (await p.set_pad_layout(False)) == {"ok": True, "kinds": None} and not [f for f in os.listdir(pads) if "bccs" in f] and len(os.listdir(pads)) == 4
-       and (await p.get_state())["pad_layout"] is None)
+    main.pad_layout.remove(main.STEAM_DIR)
+    ok("taken away with the plugin: Steam's files as they were", not [f for f in os.listdir(pads) if "bccs" in f] and len(os.listdir(pads)) == 4)
     if len(sys.argv) > 2:
         a = json.load(open(sys.argv[2])); a["pad"] = plain; json.dump(a, open(sys.argv[2], "w"))
     put(f"{home}/.steam/registry.vdf", b'"Registry"\n{\n"HKCU"\n{\n"Software"\n{\n"Valve"\n{\n"Steam"\n{\n"steamglobal"\n{\n"language"\t"german"\n}\n"language"\t"russian"\n}\n}\n}\n}\n}\n')

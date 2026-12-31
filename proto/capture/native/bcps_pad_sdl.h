@@ -1,105 +1,53 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-// Part of sdl_window.cpp: pads without a touch pad (bcps_pad.h) between SDL's events and the console's pad.
-#include <array>
+// Part of sdl_window.cpp: the console's touch pad for who has Steam Input in hand. Steam Input gives a game an Xbox pad, keys and a mouse, never a touch
+// pad. So the mouse is the finger: its left button puts the finger down where the pointer is, moving moves it, the right button presses the pad there.
+// Which button, stick or trackpad does that is chosen in Steam Input and nowhere here (BCCS/plugin/pad_layout.py brings a layout to start from).
+// A real touch pad, with Steam Input off, comes by SDL's own events and needs none of this.
+#include <algorithm>
 #include <fstream>
-#include <functional>
-#include <memory>
-#include <mutex>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <SDL3/SDL_gamepad.h>
 #include <SDL3/SDL_joystick.h>
-#include "video_core/renderer_native/bcps_pad.h"
+#include <SDL3/SDL_mouse.h>
 
 namespace Frontend {
 namespace {
 
-struct StickPad {
-    Input::GameController* controller = nullptr;
-    std::unique_ptr<Bcps::StickTouchPad<std::function<void(int, bool, float, float)>, std::function<void(bool)>>> pad;
-};
-std::mutex g_stick_lock; // the events' thread and the timer's
-std::array<StickPad, 4> g_stick;
-
-void StickPadPoll(const Input::GameController* controller) {
-    std::scoped_lock lock{g_stick_lock};
-    for (auto& s : g_stick) {
-        if (s.pad && s.controller == controller) {
-            s.pad->Poll(SDL_GetTicks());
-        }
+void MouseFinger(Input::GameController* controller, SDL_Window* window, const SDL_Event& event) {
+    static bool left = false, right = false;
+    if (SDL_GetWindowRelativeMouseMode(window)) { // a game or shadPS4 itself has another use for it
+        return;
     }
-}
-void StickPadsGone() {
-    std::scoped_lock lock{g_stick_lock};
-    for (auto& s : g_stick) {
-        if (s.pad) {
-            s.pad->Gone();
-        }
+    const bool motion = event.type == SDL_EVENT_MOUSE_MOTION, was = left || right;
+    if (!motion && event.button.button != SDL_BUTTON_LEFT && event.button.button != SDL_BUTTON_RIGHT) {
+        return;
     }
-}
-void StickFeed(SDL_JoystickID which, SDL_GamepadAxis axis, s16 value) {
-    SDL_Event e{};
-    e.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
-    e.gaxis.which = which, e.gaxis.axis = static_cast<u8>(axis), e.gaxis.value = value;
-    if (Input::UpdatePressedKeys(Input::InputBinding::GetInputEventFromSDLEvent(e))) {
-        Input::ActivateOutputsFromInputs();
+    if (!motion) {
+        (event.button.button == SDL_BUTTON_LEFT ? left : right) = event.button.down;
     }
-}
-// True: the event was for the touch pad alone. The right stick's go on, at rest while it is a finger.
-bool StickPadEvent(Input::GameControllers& controllers, SDL_Event& event) {
-    const bool axis = event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION;
-    if (!axis && event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_UP) {
-        return false;
+    const bool down = left || right;
+    if (!down && !was) {
+        return;
     }
-    if (axis ? event.gaxis.axis != SDL_GAMEPAD_AXIS_RIGHTX && event.gaxis.axis != SDL_GAMEPAD_AXIS_RIGHTY
-             : event.gbutton.button != SDL_GAMEPAD_BUTTON_BACK && event.gbutton.button != SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
-        return false;
+    int w = 0, h = 0;
+    SDL_GetWindowSize(window, &w, &h);
+    const float x = motion ? event.motion.x : event.button.x, y = motion ? event.motion.y : event.button.y;
+    controller->SetTouchpadState(0, down, std::clamp(x / std::max(w, 1), 0.0f, 1.0f), std::clamp(y / std::max(h, 1), 0.0f, 1.0f));
+    if (!motion && event.button.button == SDL_BUTTON_RIGHT) {
+        controller->Button(Libraries::Pad::OrbisPadButtonDataOffset::TouchPad, right);
     }
-    const SDL_JoystickID which = axis ? event.gaxis.which : event.gbutton.which;
-    SDL_Gamepad* const gamepad = SDL_GetGamepadFromID(which);
-    const u8 index = controllers.GetGamepadIndexFromJoystickId(which);
-    if (!gamepad || index >= g_stick.size() || SDL_GetNumGamepadTouchpads(gamepad) > 0) {
-        return false;
+    if (!down) { // the next one begins in the middle, with room to every side
+        SDL_WarpMouseInWindow(window, w * 0.5f, h * 0.5f);
     }
-    bool taken = false, before, now;
-    s16 x = 0, y = 0;
-    {
-        std::scoped_lock lock{g_stick_lock};
-        auto& s = g_stick[index];
-        if (!s.pad) {
-            s.controller = controllers[index];
-            s.pad = std::make_unique<typename decltype(s.pad)::element_type>(
-                [c = s.controller](int finger, bool down, float px, float py) { c->SetTouchpadState(finger, down, px, py); },
-                [c = s.controller](bool down) { c->Button(Libraries::Pad::OrbisPadButtonDataOffset::TouchPad, down); });
-        }
-        before = s.pad->TakesStick();
-        if (axis) {
-            s.pad->Stick(event.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHTY, event.gaxis.value / 32767.0f);
-            now = s.pad->TakesStick();
-            if (now) {
-                event.gaxis.value = 0;
-            }
-        } else if (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
-            s.pad->View(event.gbutton.down, SDL_GetTicks());
-            taken = true;
-        } else {
-            taken = s.pad->StickPress(event.gbutton.down);
-        }
-        now = s.pad->TakesStick();
-        if (!now && !axis) {
-            x = static_cast<s16>(s.pad->StickAt(false) * 32767), y = static_cast<s16>(s.pad->StickAt(true) * 32767);
-        }
-    }
-    if (before != now) { // the game's stick comes to rest, or gets back to where it is
-        StickFeed(which, SDL_GAMEPAD_AXIS_RIGHTX, x), StickFeed(which, SDL_GAMEPAD_AXIS_RIGHTY, y);
-    }
-    return taken;
 }
 
 // For tests, BCPS_PAD_FIFO=PATH: a pad in this process that nobody else sees, moved by the lines written there: "BUTTON 0|1" or
-// "AXIS -32768..32767" with SDL's names (a, back, rightstick, rightx, ...), "wait MS".
-void TestPad() {
+// "AXIS -32768..32767" with SDL's names (a, back, rightstick, rightx, ...), "wait MS"; and a mouse as Steam Input moves it: "mouse X Y" in
+// thousandths of the window, "mouseleft 0|1", "mouseright 0|1".
+void TestPad(SDL_Window* window) {
     const char* const path = std::getenv("BCPS_PAD_FIFO");
     if (!path || !*path) {
         return;
@@ -112,7 +60,12 @@ void TestPad() {
         std::fprintf(stderr, "NATIVE-PAD no test pad: %s\n", SDL_GetError());
         return;
     }
-    std::thread([pad, file = std::string(path)] {
+    std::thread([pad, window, file = std::string(path)] {
+        int w = 1, h = 1;
+        SDL_Event mouse{};
+        mouse.button.windowID = SDL_GetWindowID(window);
+        SDL_GetWindowSize(window, &w, &h);
+        float mx = w * 0.5f, my = h * 0.5f;
         for (;;) {
             std::ifstream in(file);
             if (!in) {
@@ -127,6 +80,17 @@ void TestPad() {
                 const SDL_GamepadButton button = SDL_GetGamepadButtonFromString(what.c_str());
                 if (what == "wait") {
                     SDL_Delay(static_cast<u32>(std::max(value, 0)));
+                } else if (what == "mouse") {
+                    int to = 0;
+                    words >> to;
+                    mx = value * w * 0.001f, my = to * h * 0.001f;
+                    mouse.type = SDL_EVENT_MOUSE_MOTION, mouse.motion.x = mx, mouse.motion.y = my;
+                    SDL_PushEvent(&mouse);
+                } else if (what == "mouseleft" || what == "mouseright") {
+                    mouse.type = value ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+                    mouse.button.button = what == "mouseleft" ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
+                    mouse.button.down = value != 0, mouse.button.x = mx, mouse.button.y = my;
+                    SDL_PushEvent(&mouse);
                 } else if (axis != SDL_GAMEPAD_AXIS_INVALID) {
                     SDL_SetJoystickVirtualAxis(pad, axis, static_cast<s16>(value));
                 } else if (button != SDL_GAMEPAD_BUTTON_INVALID) {

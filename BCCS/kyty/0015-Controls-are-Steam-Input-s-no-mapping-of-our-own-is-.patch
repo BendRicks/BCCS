@@ -1,0 +1,745 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:06:21 +0100
+Subject: [PATCH] Controls are Steam Input's: no mapping of our own is left
+
+Steam Input gives a game an Xbox pad, keys and a mouse. The pad's buttons are the console's one to one, Back is the press of the
+touch pad for as long as it is held, and the mouse is a finger on it: the left button puts it down, moving moves it, the right button
+presses the pad. Which button or stick does that is chosen in Steam Input. Gone: the right stick as a finger while Back is held, its
+latch, and Back+Start for the menu where Steam's own is there (F10 opens it). The screen's sources as the PS4 layer has them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/graphics/presentation/gameMenu.cpp        |   5 +-
+ .../presentation/screen/bcps_screen.c         |  31 ++-
+ .../presentation/window/hostInput.cpp         | 122 ++++--------
+ src/graphics/presentation/window/hostInput.h  |   2 +-
+ .../presentation/window/stickTouchPad.h       | 185 ------------------
+ src/graphics/presentation/window/window.cpp   |   8 +-
+ tests/HostInputTests.cpp                      | 123 ++++--------
+ 7 files changed, 121 insertions(+), 355 deletions(-)
+ delete mode 100644 src/graphics/presentation/window/stickTouchPad.h
+
+diff --git a/src/graphics/presentation/gameMenu.cpp b/src/graphics/presentation/gameMenu.cpp
+index 7073b9c8..394f8655 100644
+--- a/src/graphics/presentation/gameMenu.cpp
++++ b/src/graphics/presentation/gameMenu.cpp
+@@ -133,7 +133,8 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
+ 		}
+ 		const bool combination = (button == SDL_GAMEPAD_BUTTON_BACK && g_start_down) ||
+ 		                         (button == SDL_GAMEPAD_BUTTON_START && g_back_down);
+-		// KYTY_MENU_GUIDE=0: Steam runs beside the game and opens its own menu with this button.
++		// KYTY_MENU_GUIDE=0: Steam runs beside the game and opens its own menu with this button. View and Menu together are the game's then too:
++		// Steam Input can put F10, the menu's key, on any button.
+ 		static const bool guide_is_steams = [] {
+ 			const char* v = std::getenv("KYTY_MENU_GUIDE");
+ 			return v != nullptr && v[0] == '0';
+@@ -141,7 +142,7 @@ bool ProcessGameMenuInput(const SDL_Event& event) {
+ 		if (button == SDL_GAMEPAD_BUTTON_GUIDE && guide_is_steams) {
+ 			return true;
+ 		}
+-		if (button == SDL_GAMEPAD_BUTTON_GUIDE || combination) {
++		if (button == SDL_GAMEPAD_BUTTON_GUIDE || (combination && !guide_is_steams)) {
+ 			SetState(GameMenuOpen() ? MenuState {} : MenuState {Page::Main, ItemResume});
+ 			return true;
+ 		}
+diff --git a/src/graphics/presentation/screen/bcps_screen.c b/src/graphics/presentation/screen/bcps_screen.c
+index 045fa1e8..29c7264a 100644
+--- a/src/graphics/presentation/screen/bcps_screen.c
++++ b/src/graphics/presentation/screen/bcps_screen.c
+@@ -100,6 +100,8 @@ static struct {
+ 			double    from;             // this second began
+ 			_Atomic double clock;       // the GPU's, of its highest
+ 			uint32_t  tight;            // seconds in a row without room
++			double    each;             // how long a picture takes, smoothed as LATE is
++			struct { double at, late, each, hold, next; uint32_t was, wait, later; } tried; // lowered because pictures came late: when, how it was before; not again before HOLD, looked at again at NEXT
+ 			uint32_t  shown, down, calm, wait; // pictures in it; steps below the full height; good seconds in a row, and how many it takes to go up
+ 		} load;
+ 	} hx;
+@@ -306,6 +308,7 @@ static uint32_t HxRows(double now) { // for the next picture; 0: the full height
+ 	if (least < 0) least = getenv("BCPS_HELIX_LEAST") ? atoi(getenv("BCPS_HELIX_LEAST")) : 1440;
+ 	if (s.hx.now || !least) return s.hx.now;
+ 	const uint32_t most = s.hx.in.out_h, low = (uint32_t)least < most ? (uint32_t)least : most;
++	if (low >= most) return 0; // it is no higher than that anyway (The Order: 1333)
+ 	if (!s.hx.load.on) {
+ 		s.hx.load.stop = false, s.hx.load.from = now, s.hx.load.wait = 10, s.hx.load.clock = 1;
+ 		s.hx.load.on = !pthread_create(&s.hx.load.th, NULL, HxLoad, NULL);
+@@ -316,10 +319,34 @@ static uint32_t HxRows(double now) { // for the next picture; 0: the full height
+ 		const uint32_t n = __atomic_exchange_n(&s.hx.load.n, 0, __ATOMIC_RELAXED), busy = __atomic_exchange_n(&s.hx.load.busy, 0, __ATOMIC_RELAXED), was = s.hx.load.down;
+ 		const double   a = ms / s.hx.load.shown, load = n ? (double)busy / n * s.hx.load.clock : 0, full = a < 16.67 ? load * a / 16.67 : load; // of the time 60 a second leave
+ 		if (n > 100 && ms < 2000) {
++			s.hx.load.each = s.hx.load.each ? s.hx.load.each * 0.75 + a * 0.25 : a;
+ 			s.hx.load.tight = full > 0.875 || (full > 0.7 && s.late > 0.02) ? s.hx.load.tight + 1 : 0;
+-			const bool many = full > 0.7 && s.late > 0.04;
+-			if (s.hx.load.tight >= 2 || (a > 17.2 && full > 0.875) || many) {
++			const bool many = full > 0.7 && s.late > 0.04 && now >= s.hx.load.tried.hold, busy_gpu = full > 0.875;
++			// Late pictures need not be the GPU's fault: in Horizon's camp a thread of ours is the limit, and 1440 rows changed
++			// nothing (the full height, 1800, no faster: 21.4 ms both, 31 December). So such a step is looked at ten seconds later and taken back if it did not help.
++			if (!busy_gpu && now < s.hx.load.tried.hold) s.hx.load.tight = 0;
++			if (s.hx.load.down <= s.hx.load.tried.was) s.hx.load.tried.at = 0;
++			if (s.hx.load.tried.at && busy_gpu) s.hx.load.tried.at = now; // now it is the GPU: judged when that is over
++			if (s.hx.load.tried.at && now - s.hx.load.tried.at > 10000) {
++				const bool helped = s.late < s.hx.load.tried.late * 0.8 || s.hx.load.each < s.hx.load.tried.each * 0.97;
++				s.hx.load.tried.at = 0;
++				if (helped) { // or the player turned round meanwhile: asked again if it stays late
++					s.hx.load.tried.later = s.hx.load.tried.later && s.hx.load.tried.later < 480 ? s.hx.load.tried.later * 2 : s.hx.load.tried.later ? 480 : 30;
++					s.hx.load.tried.wait = 0, s.hx.load.tried.next = now + s.hx.load.tried.later * 1000.0;
++				} else {
++					s.hx.load.tried.later = 0;
++					s.hx.load.tried.wait = s.hx.load.tried.wait ? (s.hx.load.tried.wait < 480 ? s.hx.load.tried.wait * 2 : 480) : 60;
++					s.hx.load.tried.hold = now + s.hx.load.tried.wait * 1000.0;
++					fprintf(stderr, "[helix] fewer rows do not help: %.1f %% late, %.1f %% before; again in %u s\n", s.late * 100, s.hx.load.tried.late * 100, s.hx.load.tried.wait);
++					s.hx.load.down = s.hx.load.tried.was, s.hx.load.tight = 0, s.hx.load.calm = 0, s.hx.load.up = false;
++				}
++			} else if (s.hx.load.down && !s.hx.load.tried.at && !busy_gpu && s.late > 0.02 && now >= s.hx.load.tried.next) {
++				s.hx.load.down = 0, s.hx.load.tight = 0, s.hx.load.calm = 0, s.hx.load.up = false; // how is it without? 15 s, then the step again
++				s.hx.load.tried.hold = now + 15000, s.hx.load.tried.next = now + 60000;
++			} else if (s.hx.load.tight >= 2 || (a > 17.2 && full > 0.875) || many) {
+ 				s.hx.load.tight = 0;
++				if (busy_gpu) s.hx.load.tried.next = now + 120000; // there the GPU was the reason
++				if (!busy_gpu && !s.hx.load.tried.at && s.hx.load.down < 3) s.hx.load.tried.at = now, s.hx.load.tried.late = s.late, s.hx.load.tried.each = s.hx.load.each, s.hx.load.tried.was = s.hx.load.down;
+ 				s.hx.load.wait = !s.hx.load.up ? 10 : s.hx.load.wait < 80 ? s.hx.load.wait * 2 : s.hx.load.wait;
+ 				s.hx.load.up = false, s.hx.load.calm = 0, s.hx.load.down = many ? 3 : s.hx.load.down + (s.hx.load.down < 3);
+ 			} else if (full < 0.68 && s.late < 0.01) {
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index bea8961e..ca4cba34 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -1,5 +1,4 @@
+ #include "graphics/presentation/window/hostInput.h"
+-#include "graphics/presentation/window/stickTouchPad.h"
+ 
+ #include <SDL3/SDL.h>
+ 
+@@ -13,7 +12,6 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdlib>
+-#include <functional>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -129,7 +127,6 @@ constexpr std::array PAD_DEFAULTS = {
+     PadDefault {"R2", "RightTrigger"},     PadDefault {"Up", "DpadUp"},
+     PadDefault {"Down", "DpadDown"},       PadDefault {"Left", "DpadLeft"},
+     PadDefault {"Right", "DpadRight"},     PadDefault {"TouchPad", "Touchpad"},
+-    PadDefault {"GyroToggle", "Back"},
+ };
+ 
+ constexpr std::string_view PAD_PREFIX = "Pad:";
+@@ -179,13 +176,11 @@ std::unordered_map<int, std::array<bool, 2>> g_pad_trigger_pressed;
+ constexpr float TOUCHPAD_SWIPE_MS      = 200.0f;
+ constexpr int   TOUCHPAD_SWIPE_POLL_MS = 8;
+ 
+-// A pad without a touch pad (an Xbox layout) whose buttons the user has not mapped: Back is the touch pad, as games open
+-// bags and maps with it and some stories stop at a swipe. A tap clicks it, Back held clicks it for as long; the right
+-// stick while Back is held is a finger on it, and Back with the right stick pressed leaves the stick a finger until the
+-// same again, for two hands on the sticks. The gyro toggle, which Back is by default, can still be mapped.
+-using StickTouchPad = Bcps::StickTouchPad<std::function<void(int, bool, float, float)>, std::function<void(bool)>>;
+-
+-std::unordered_map<int, StickTouchPad> g_stick_touchpads;
++// Steam Input gives a game an Xbox pad, keys and a mouse, never a touch pad. So the mouse is the finger: its left button puts the finger down
++// where the pointer is, moving moves it, the right button presses the pad there; and Back is a press of the pad. Which button, stick or trackpad
++// does that is chosen in Steam Input. A keymap of the user's, the touch pad mode and the mouse as a stick go before it.
++bool g_finger_left  = false;
++bool g_finger_right = false;
+ 
+ // The control of the touch pad swipe in progress and its start time.
+ std::size_t g_swipe_control  = INVALID_CONTROL;
+@@ -279,6 +274,7 @@ public:
+ 			for (const auto& item: PAD_DEFAULTS) {
+ 				AssignPad(ControlFromName(item.control), SourceFromName(item.source));
+ 			}
++			m_pad_controls[SourceFromName("Back")] = ControlFromName("TouchPad"); // beside a real one's own press
+ 		}
+ 	}
+ 	[[nodiscard]] bool  Custom() const { return m_custom; }
+@@ -288,8 +284,6 @@ public:
+ 		return source < m_pad_controls.size() ? m_pad_controls[source] : INVALID_CONTROL;
+ 	}
+ 
+-	[[nodiscard]] bool CustomPad() const { return m_custom_pad; }
+-
+ 	static std::size_t SourceFromButton(int button) {
+ 		const auto item = std::find_if(PAD_SOURCES.begin(), PAD_SOURCES.end(),
+ 		                               [button](const auto& s) { return s.button == button; });
+@@ -600,6 +594,10 @@ int PollMouse(uint64_t now_ms) {
+ }
+ 
+ bool IsCursorActivity(const SDL_Event& event) {
++	static const bool steam = std::getenv("KYTY_MENU_GUIDE") != nullptr; // a console: the mouse is Steam Input's finger, its arrow is not to be seen
++	if (steam) {
++		return false;
++	}
+ 	SDL_MouseID which;
+ 	switch (event.type) {
+ 		case SDL_EVENT_MOUSE_MOTION:
+@@ -656,51 +654,6 @@ void ApplyPadControl(int id, std::size_t control, std::size_t source, bool down)
+ 	}
+ }
+ 
+-bool LacksTouchPad(int id) {
+-	auto* pad = SDL_GetGamepadFromID(id);
+-	return pad != nullptr && !GetInputMap().CustomPad() && SDL_GetNumGamepadTouchpads(pad) <= 0;
+-}
+-
+-StickTouchPad& StickTouchPadOf(int id) {
+-	const auto touch = [id](int finger, bool down, float x, float y) {
+-		if (finger == 0) {
+-			Controller::SetTouchPad(id, 0, down, 0.25f, y); // the click
+-		} else {
+-			Controller::SetTouchPad(id, finger, down, x, y, false);
+-		}
+-	};
+-	const auto click = [id](bool down) { Controller::SetButton(id, Controller::PAD_BUTTON_TOUCH_PAD, down); };
+-	return g_stick_touchpads.try_emplace(id, touch, click).first->second;
+-}
+-
+-// True when the button was Back's, or the right stick's press with it.
+-bool StickTouchPadButton(int id, int button, bool down) {
+-	if (button == SDL_GAMEPAD_BUTTON_BACK && LacksTouchPad(id)) {
+-		auto& state = StickTouchPadOf(id);
+-		state.View(down, SDL_GetTicks());
+-		if (!state.TakesStick()) { // the game gets the stick back where it is
+-			Controller::SetRightStick(id, 128 + static_cast<int>(state.StickAt(false) * 127.0f), 128 + static_cast<int>(state.StickAt(true) * 127.0f));
+-		}
+-		return true;
+-	}
+-	if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+-		const auto it = g_stick_touchpads.find(id);
+-		return it != g_stick_touchpads.end() && it->second.StickPress(down);
+-	}
+-	return false;
+-}
+-
+-int PollStickTouchPads(uint64_t now_ms) {
+-	int wait = -1;
+-	for (auto& [id, state]: g_stick_touchpads) {
+-		state.Poll(now_ms);
+-		if (const int next = state.Wait(now_ms); next >= 0 && (wait < 0 || next < wait)) {
+-			wait = next;
+-		}
+-	}
+-	return wait;
+-}
+-
+ int PollGamepadTouchPad(uint64_t now_ms) {
+ 	float x       = 0;
+ 	float y       = 0;
+@@ -754,9 +707,6 @@ int PollGamepadTouchPad(uint64_t now_ms) {
+ } // namespace
+ 
+ void HostInputPadButton(int id, int button, bool down) {
+-	if (StickTouchPadButton(id, button, down)) {
+-		return;
+-	}
+ 	const auto  source = InputMap::SourceFromButton(button);
+ 	const auto& map    = GetInputMap();
+ 	ApplyPadControl(id, map.PadControl(source), source, down);
+@@ -783,24 +733,7 @@ void HostInputPadTrigger(int id, bool left, int value) {
+ 	}
+ }
+ 
+-bool HostInputPadRightStick(int id, bool horizontal, int value) {
+-	if (!LacksTouchPad(id)) {
+-		return false;
+-	}
+-	auto& state = StickTouchPadOf(id);
+-	state.Stick(!horizontal, static_cast<float>(value - 128) / 127.0f);
+-	if (!state.TakesStick()) {
+-		return false;
+-	}
+-	Controller::SetRightStick(id, 128, 128);
+-	return true;
+-}
+-
+ void HostInputDisconnectGamepad(int id) {
+-	if (const auto it = g_stick_touchpads.find(id); it != g_stick_touchpads.end()) {
+-		it->second.Gone();
+-		g_stick_touchpads.erase(it);
+-	}
+ 	g_pad_trigger_pressed.erase(id);
+ 	HostInputDisconnectGamepadTouchPad(id);
+ }
+@@ -815,7 +748,7 @@ void HostInputInit(SDL_Window* window) {
+ 
+ void HostInputShutdown() {
+ 	g_pad_trigger_pressed.clear();
+-	g_stick_touchpads.clear();
++	g_finger_left = g_finger_right = false;
+ 	HostInputSetTouchPadMode(false);
+ 	int gamepad_touch_id = -1;
+ 	{
+@@ -853,6 +786,36 @@ void HostInputMouseButton(uint8_t mouse_button, bool down) {
+ 	}
+ }
+ 
++void HostInputMouseFinger(uint8_t mouse_button, bool down, float x, float y) {
++	const bool was = g_finger_left || g_finger_right;
++	if (mouse_button == SDL_BUTTON_LEFT) {
++		g_finger_left = down;
++	} else if (mouse_button == SDL_BUTTON_RIGHT) {
++		g_finger_right = down;
++	} else if (mouse_button != 0) {
++		return;
++	}
++	const bool finger = g_finger_left || g_finger_right;
++	if ((!finger && !was) || g_mouse_window == nullptr) {
++		return;
++	}
++	if (GetInputMap().Custom() || TouchPadModeActive() || g_mouse.enabled) {
++		g_finger_left = g_finger_right = false;
++		return;
++	}
++	int width  = 0;
++	int height = 0;
++	SDL_GetWindowSize(g_mouse_window, &width, &height);
++	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, finger, std::clamp(x / static_cast<float>(std::max(width, 1)), 0.0f, 1.0f),
++	                        std::clamp(y / static_cast<float>(std::max(height, 1)), 0.0f, 1.0f), false);
++	if (mouse_button == SDL_BUTTON_RIGHT) {
++		Controller::SetButton(Controller::HOST_INPUT_CONTROLLER_ID, Controller::PAD_BUTTON_TOUCH_PAD, down);
++	}
++	if (!finger) { // the next one begins in the middle, with room to every side
++		SDL_WarpMouseInWindow(g_mouse_window, static_cast<float>(width) * 0.5f, static_cast<float>(height) * 0.5f);
++	}
++}
++
+ void HostInputMouseTouchPad(bool down, float x, float y) {
+ 	RecordMouseTouchPadPosition(x, y);
+ 	{
+@@ -1094,9 +1057,6 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
+ 	if (const int swipe_timeout = PollTouchPadSwipe(SDL_GetTicks()); swipe_timeout >= 0) {
+ 		timeout = timeout < 0 ? swipe_timeout : std::min(timeout, swipe_timeout);
+ 	}
+-	if (const int stick_timeout = PollStickTouchPads(SDL_GetTicks()); stick_timeout >= 0) {
+-		timeout = timeout < 0 ? stick_timeout : std::min(timeout, stick_timeout);
+-	}
+ 	timeout              = timeout < 0 ? max_wait_ms : std::min(timeout, max_wait_ms);
+ 	const bool has_event = SDL_WaitEventTimeout(event, timeout);
+ 
+diff --git a/src/graphics/presentation/window/hostInput.h b/src/graphics/presentation/window/hostInput.h
+index c17f263d..ed3f5e9d 100644
+--- a/src/graphics/presentation/window/hostInput.h
++++ b/src/graphics/presentation/window/hostInput.h
+@@ -22,11 +22,11 @@ void               HostInputInit(SDL_Window* window);
+ void               HostInputShutdown();
+ void               HostInputKey(int key_code, bool down);
+ void               HostInputMouseButton(uint8_t mouse_button, bool down);
++void               HostInputMouseFinger(uint8_t mouse_button, bool down, float x, float y); // button 0: it moved
+ void               HostInputMouseTouchPad(bool down, float x, float y);
+ void               HostInputMouseMotion(float x, float y);
+ void               HostInputPadButton(int id, int sdl_button, bool down);
+ void               HostInputPadTrigger(int id, bool left, int value);
+-[[nodiscard]] bool HostInputPadRightStick(int id, bool horizontal, int value);
+ void               HostInputDisconnectGamepad(int id);
+ void               HostInputSetTouchPadMode(bool enabled);
+ void               HostInputToggleTouchPadMode();
+diff --git a/src/graphics/presentation/window/stickTouchPad.h b/src/graphics/presentation/window/stickTouchPad.h
+deleted file mode 100644
+index 403c6eaa..00000000
+--- a/src/graphics/presentation/window/stickTouchPad.h
++++ /dev/null
+@@ -1,185 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-or-later
+-#pragma once
+-// A pad without a touch pad (an Xbox layout, and every pad behind Steam Input): its View button is the touch pad. Games open maps and
+-// bags with the pad's click, and some stories stop until a finger has moved over it (Until Dawn). The same file serves both halves of BCCS, PS4 and PS5:
+-//   a tap clicks it, View held alone clicks it for as long;
+-//   the right stick while View is held is a finger on it: it goes down opposite to where the stick points and moves across the middle,
+-//   no faster than a hand does: a game looks at the pad once a frame and has to see it on its way;
+-//   a stick that is not at rest when View goes down stays the game's until it is: who opens the map while turning wants the map;
+-//   View with the right stick pressed leaves the stick a finger until the same again, for two hands on the sticks.
+-// Only the console's own state is written here; who calls it holds the lock. TOUCH(finger, down, x, y), CLICK(down). Test: proto/run/pad_test.cpp.
+-#include <algorithm>
+-#include <cmath>
+-#include <cstdint>
+-
+-namespace Bcps {
+-
+-template <typename Touch, typename Click>
+-class StickTouchPad {
+-public:
+-    StickTouchPad(Touch touch_, Click click_) : touch(touch_), click(click_) {}
+-
+-    // The stick belongs to the touch pad: the game is to see it at rest.
+-    bool TakesStick() const {
+-        return latched || (held && !turning);
+-    }
+-    void View(bool down, uint64_t now) {
+-        if (down) {
+-            held = true, used = false, turning = std::hypot(stick[0], stick[1]) >= kRest;
+-            Press(false);
+-            press_end = 0, press_at = now + kHold;
+-            return;
+-        }
+-        if (!held) {
+-            return;
+-        }
+-        held = false, press_at = 0;
+-        if (pressed) {
+-            Press(false);
+-        } else if (!used) {
+-            Press(true);
+-            press_end = now + kTap;
+-        }
+-        if (!latched) {
+-            leave = finger;
+-            spent = false, reach = 0;
+-        }
+-    }
+-    // True: that press was meant for this here, not for the game.
+-    bool StickPress(bool down) {
+-        if (down && held) {
+-            latched = !latched, used = swallowed = true, turning = false;
+-            Press(false);
+-            leave = finger && !latched;
+-            return true;
+-        }
+-        if (!down && swallowed) {
+-            swallowed = false;
+-            return true;
+-        }
+-        return false;
+-    }
+-    void Stick(bool vertical, float value) { // -1..1
+-        stick[vertical] = std::clamp(value, -1.0f, 1.0f);
+-        turning = turning && std::hypot(stick[0], stick[1]) >= kRest;
+-        if (TakesStick()) {
+-            Move();
+-        }
+-    }
+-    float StickAt(bool vertical) const {
+-        return stick[vertical];
+-    }
+-    void Poll(uint64_t now) { // clicks that begin or end with time
+-        if (press_at && now >= press_at) {
+-            press_at = 0;
+-            if (held && !used) {
+-                Press(true);
+-            }
+-        }
+-        if (press_end && now >= press_end) {
+-            press_end = 0;
+-            Press(false);
+-        }
+-        if (finger) {
+-            const float step = fresh ? 0.0f : std::min<uint64_t>(now - moved, 20) * kSpeed; // it goes down first and moves then
+-            fresh = false;
+-            const float x = goal[0] - at[0], y = goal[1] - at[1], left = std::hypot(x, y);
+-            if (left > step) {
+-                at[0] += x / left * step, at[1] += y / left * step;
+-            } else {
+-                at[0] = goal[0], at[1] = goal[1];
+-            }
+-            if (left > 0 && step > 0) {
+-                touch(1, true, at[0], at[1]);
+-            }
+-            if (leave && left <= step) {
+-                Lift();
+-            }
+-        }
+-        moved = now;
+-    }
+-    int Wait(uint64_t now) const { // ms until Poll has something to do; -1: nothing
+-        uint64_t next = press_at && press_end ? std::min(press_at, press_end) : press_at + press_end;
+-        if (finger && (leave || at[0] != goal[0] || at[1] != goal[1])) {
+-            next = now + 4;
+-        }
+-        return !next ? -1 : next > now ? static_cast<int>(next - now) : 0;
+-    }
+-    void Gone() { // the pad is
+-        Press(false);
+-        Lift();
+-        held = used = latched = swallowed = spent = turning = false;
+-        press_at = press_end = 0;
+-        stick[0] = stick[1] = reach = 0;
+-    }
+-
+-private:
+-    static constexpr uint64_t kHold = 250, kTap = 80; // ms
+-    static constexpr float kRest = 0.3f, kFrom = -0.35f, kWay = 0.75f, kSpeed = kWay / 100; // of the pad, a ms
+-
+-    void Press(bool down) {
+-        if (pressed != down) {
+-            pressed = down;
+-            touch(0, down, 0.5f, 0.5f);
+-            click(down);
+-        }
+-    }
+-    void Lift() {
+-        if (finger) {
+-            finger = leave = false;
+-            touch(1, false, at[0], at[1]);
+-        }
+-    }
+-    // Lifted once the stick turns back, at the end of its way: letting go of the stick is no swipe the other way.
+-    void Move() {
+-        const float full = std::hypot(stick[0], stick[1]), far = std::min(full, 1.0f);
+-        if (far < kRest) {
+-            leave = finger;
+-            spent = false, reach = 0;
+-            return;
+-        }
+-        if (held) {
+-            used = true;
+-            Press(false);
+-        }
+-        if (spent) {
+-            return;
+-        }
+-        reach = std::max(reach, far);
+-        if (far < 0.8f * reach) {
+-            leave = finger;
+-            spent = true;
+-            return;
+-        }
+-        if (leave) { // the one before is still on its way
+-            Lift();
+-        }
+-        const float along = kFrom + kWay * (reach - kRest) / (1.0f - kRest); // REACH: on the stick's way back the finger still goes to the end
+-        for (int i = 0; i < 2; i++) {
+-            goal[i] = 0.5f + along * stick[i] / full;
+-            if (!finger) {
+-                at[i] = 0.5f + kFrom * stick[i] / full;
+-            }
+-        }
+-        if (!finger) {
+-            finger = fresh = true;
+-            touch(1, true, at[0], at[1]);
+-        }
+-    }
+-
+-    Touch touch;
+-    Click click;
+-    bool held = false;      // View is
+-    bool turning = false;   // the stick was not at rest when View went down, nor since
+-    bool used = false;      // with the stick, so letting go of it is no click
+-    bool pressed = false;   // the touch pad is
+-    bool fresh = false;     // the finger has just gone down
+-    bool latched = false, swallowed = false; // the stick's press was ours, so its release is
+-    bool finger = false, spent = false;      // on the pad; lifted on the stick's way back, it has to come to rest first
+-    float reach = 0;        // the farthest the stick was in this swipe
+-    bool leave = false;     // it goes up when it is where it was to go
+-    float stick[2]{}, at[2]{0.5f, 0.5f}, goal[2]{};
+-    uint64_t press_at = 0, press_end = 0, moved = 0;
+-};
+-
+-} // namespace Bcps
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 07fd5f2e..fc373863 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -293,10 +293,14 @@ static void GameEventMouse([[maybe_unused]] const EventMouse& mb) {
+ 		}
+ 
+ 		HostInputMouseButton(mouse_button, mb.down);
++		if (!mb.touch) {
++			HostInputMouseFinger(mouse_button, mb.down, static_cast<float>(mb.x), static_cast<float>(mb.y));
++		}
+ 		if (!mb.touch && mb.left) {
+ 			HostInputMouseTouchPad(mb.down, static_cast<float>(mb.x), static_cast<float>(mb.y));
+ 		}
+ 	} else if (mb.motion && !mb.touch) {
++		HostInputMouseFinger(0, false, static_cast<float>(mb.x), static_cast<float>(mb.y));
+ 		if (mb.left) {
+ 			HostInputMouseTouchPad(true, static_cast<float>(mb.x), static_cast<float>(mb.y));
+ 		} else {
+@@ -373,10 +377,6 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
+ 			    HostInputGamepadAxis(f.id, f.axis_id == SDL_GAMEPAD_AXIS_LEFTX, value)) {
+ 				return;
+ 			}
+-			if ((f.axis_id == SDL_GAMEPAD_AXIS_RIGHTX || f.axis_id == SDL_GAMEPAD_AXIS_RIGHTY) &&
+-			    HostInputPadRightStick(f.id, f.axis_id == SDL_GAMEPAD_AXIS_RIGHTX, value)) {
+-				return;
+-			}
+ 			Controller::SetAxis(f.id, axis, value);
+ 		}
+ 	}
+diff --git a/tests/HostInputTests.cpp b/tests/HostInputTests.cpp
+index d37e6897..fa4820d9 100644
+--- a/tests/HostInputTests.cpp
++++ b/tests/HostInputTests.cpp
+@@ -28,8 +28,7 @@ struct Touch {
+ };
+ // Finger 1 of the host input controller.
+ std::vector<Touch> host_touches;
+-// Of the gamepad.
+-std::vector<Touch> pad_touches;
++uint32_t           host_buttons = 0;
+ } // namespace
+ 
+ namespace Fake {
+@@ -37,10 +36,6 @@ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
+ 	return id == 1 || id == 2 ? reinterpret_cast<SDL_Gamepad*>(static_cast<uintptr_t>(id))
+ 	                          : nullptr;
+ }
+-int touchpads = 1;
+-int GetNumGamepadTouchpads(SDL_Gamepad*) {
+-	return touchpads;
+-}
+ Sint16 GetGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
+ 	return physical_stick[axis == SDL_GAMEPAD_AXIS_LEFTY ? 1 : 0];
+ }
+@@ -61,6 +56,15 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
+ 	*x = *y = 0.0f;
+ 	return 0;
+ }
++bool GetWindowSize(SDL_Window*, int* w, int* h) {
++	*w = 1280;
++	*h = 720;
++	return true;
++}
++int  warps = 0;
++void WarpMouseInWindow(SDL_Window*, float, float) {
++	warps++;
++}
+ } // namespace Fake
+ 
+ #define SDL_GetGamepadFromID Fake::GetGamepadFromID
+@@ -70,9 +74,11 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
+ #define SDL_HideCursor       Fake::HideCursor
+ #define SDL_ShowCursor       Fake::ShowCursor
+ #define SDL_GetMouseState    Fake::GetMouseState
+-#define SDL_GetNumGamepadTouchpads Fake::GetNumGamepadTouchpads
++#define SDL_GetWindowSize    Fake::GetWindowSize
++#define SDL_WarpMouseInWindow Fake::WarpMouseInWindow
+ #include "graphics/presentation/window/hostInput.cpp"
+-#undef SDL_GetNumGamepadTouchpads
++#undef SDL_GetWindowSize
++#undef SDL_WarpMouseInWindow
+ #undef SDL_GetGamepadFromID
+ #undef SDL_GetGamepadAxis
+ #undef SDL_GetTicks
+@@ -83,6 +89,9 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
+ 
+ namespace Libs::Controller {
+ void SetButton(int id, uint32_t button, bool down) {
++	if (id == HOST_INPUT_CONTROLLER_ID) {
++		host_buttons = down ? host_buttons | button : host_buttons & ~button;
++	}
+ 	if (id == 1) {
+ 		guest_buttons = down ? guest_buttons | button : guest_buttons & ~button;
+ 	}
+@@ -95,7 +104,6 @@ void SetAxis(int id, Axis axis, int value) {
+ void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
+ 	if (id == 1 && finger == 1) {
+ 		guest_touch = down;
+-		pad_touches.push_back({down, x, y, click});
+ 	}
+ 	if (id == HOST_INPUT_CONTROLLER_ID && finger == 1) {
+ 		host_touches.push_back({down, x, y, click});
+@@ -262,77 +270,32 @@ void TestDisabledMappingTabs() {
+ 	      "explicit mappings no longer override defaults");
+ }
+ 
+-// A pad without a touch pad, its buttons not mapped: Back and the right stick are one. A run of its own, as the
+-// mappings are read once.
+-void TestStickTouchPad() {
+-	Inputs     inputs;
+-	const auto back  = [](bool down) { HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, down); };
+-	const auto press = [](bool down) { HostInputPadButton(1, SDL_GAMEPAD_BUTTON_RIGHT_STICK, down); };
+-	const auto up    = [](int value) { return HostInputPadRightStick(1, false, value); };
+-	const auto pass  = [](int ms) {
+-		for (int i = 0; i < ms; i += 4) {
+-			(void)WaitAt(now + 4);
+-		}
+-	};
+-	Fake::touchpads  = 1;
+-	Check(!up(0), "a pad with a touch pad lost its right stick");
+-	Fake::touchpads = 0;
+-	Check(!up(0) && !up(128), "the right stick was taken without Back");
+-
+-	now = 1000;
+-	back(true);
+-	Check(WaitAt(1000) == 250 && guest_buttons == 0, "Back clicked before it was a tap or held");
+-	now = 1050;
+-	back(false);
+-	Check(guest_buttons == PAD_BUTTON_TOUCH_PAD && WaitAt(1050) == 80, "a tap of Back did not click");
+-	Check(WaitAt(1130) == 1000 && guest_buttons == 0, "a tap's click did not end");
+-
+-	now = 2000;
+-	back(true);
+-	(void)WaitAt(2250);
+-	Check(guest_buttons == PAD_BUTTON_TOUCH_PAD, "Back held did not click");
+-	back(false);
+-	Check(guest_buttons == 0, "Back let go went on clicking");
+-
+-	now = 3000;
+-	back(true);
+-	pad_touches.clear();
+-	Check(up(60) && up(0) && up(20) && up(80) && up(128), "the stick was not taken with Back held");
+-	pass(200); // all of it came at once; the finger takes its time
+-	Check(pad_touches.size() > 20 && Near(pad_touches[0].y, 0.85f) && Near(pad_touches[pad_touches.size() - 2].y, 0.1f) && !pad_touches.back().down,
+-	      "a flick up is not one stroke up across the middle");
+-	for (std::size_t i = 1; i < pad_touches.size(); i++) {
+-		Check(pad_touches[i].y <= pad_touches[i - 1].y && pad_touches[i].y > pad_touches[i - 1].y - 0.05f, "the finger jumped");
+-	}
+-	back(false);
+-	Check(guest_buttons == 0 && WaitAt(3400) == 1000, "a swipe clicked too");
+-	Check(!up(0) && !up(128), "the stick stayed taken after Back");
+-
+-	back(true);
+-	press(true);
+-	press(false);
+-	back(false);
+-	Check(guest_buttons == 0, "leaving the stick a finger pressed something");
+-	pad_touches.clear();
+-	Check(up(255) && up(128), "the stick is no finger without Back");
+-	pass(200);
+-	Check(pad_touches.size() > 20 && Near(pad_touches[0].y, 0.15f) && Near(pad_touches[pad_touches.size() - 2].y, 0.9f),
+-	      "the stick is no finger without Back");
+-	back(true);
+-	press(true);
+-	press(false);
+-	back(false);
+-	Check(!up(255) && !up(128), "the stick stayed a finger");
+-	Check(!up(255), "the stick was taken");
+-	back(true);
+-	pass(60);
+-	Check(!up(250), "a turning stick was taken by Back");
+-	back(false);
+-	Check(guest_buttons == PAD_BUTTON_TOUCH_PAD && !up(128), "a tap while turning did not click");
+-	pass(100);
+-	press(true);
++// Nothing mapped, as behind Steam Input: Back presses the touch pad for as long as it is held, the mouse is a finger on it.
++void TestSteamInput() {
++	Inputs inputs;
++	guest_buttons = 0;
++	HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, true);
++	Check(guest_buttons == PAD_BUTTON_TOUCH_PAD, "Back does not press the touch pad");
++	HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, false);
++	Check(guest_buttons == 0, "Back let go went on pressing");
++	HostInputPadButton(1, SDL_GAMEPAD_BUTTON_RIGHT_STICK, true);
+ 	Check(guest_buttons == PAD_BUTTON_R3, "the right stick's press was lost");
+-	press(false);
++	HostInputPadButton(1, SDL_GAMEPAD_BUTTON_RIGHT_STICK, false);
++
++	HostInputInit(reinterpret_cast<SDL_Window*>(static_cast<uintptr_t>(8)));
++	host_touches.clear();
++	HostInputMouseFinger(0, false, 10, 10);
++	Check(host_touches.empty(), "a mouse without a button touched");
++	HostInputMouseFinger(SDL_BUTTON_LEFT, true, 640, 360);
++	HostInputMouseFinger(0, false, 640, 180);
++	HostInputMouseFinger(SDL_BUTTON_LEFT, false, 640, 0);
++	Check(host_touches.size() == 3 && host_touches[0].down && host_touches[1].down && !host_touches[2].down && Near(host_touches[2].y, 0) &&
++	          host_touches[1].y < host_touches[0].y && host_buttons == 0,
++	      "the mouse's left button is no swipe");
++	HostInputMouseFinger(SDL_BUTTON_RIGHT, true, 640, 360);
++	Check(host_buttons == PAD_BUTTON_TOUCH_PAD && host_touches.back().down, "the mouse's right button does not press");
++	HostInputMouseFinger(SDL_BUTTON_RIGHT, false, 640, 360);
++	Check(host_buttons == 0 && !host_touches.back().down && Fake::warps == 2, "the mouse's press did not end");
+ }
+ } // namespace
+ 
+@@ -341,7 +304,7 @@ int main(int argc, char** /*argv*/) {
+ 	Config::ConfigOptions options;
+ 	if (argc > 1) {
+ 		Config::Load(options);
+-		TestStickTouchPad();
++		TestSteamInput();
+ 		Config::Shutdown();
+ 		return 0;
+ 	}
+-- 
+2.55.0
+
