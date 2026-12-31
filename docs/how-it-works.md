@@ -42,5 +42,6 @@ The BC-250 has the PS5's own GPU generation, so KytyPS5-Native runs a game's sha
 | [`proto/aco`](../proto/aco), [`proto/mesa`](../proto/mesa) | SPIR-V to gfx1013, on Mesa's ACO |
 | [`proto/native`](../proto/native), [`proto/run`](../proto/run) | PS4 GPU state to gfx10 commands and descriptors |
 | [`proto/screen`](../proto/screen) | output to the screen, FSR 1 |
+| [`proto/motion`](../proto/motion) | the gamepad's motion sensor, read next to Steam Input |
 | [`proto/helix`](../proto/helix) | the HelixSR loader, frame generation |
 | [`proto/capture`](../proto/capture) | changes to shadPS4 |

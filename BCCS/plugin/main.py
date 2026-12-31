@@ -4,6 +4,7 @@
 # games; and a graphics driver with mesh shaders for Steam games. All come with the plugin (payload/): nothing is fetched
 # from the network. The driver goes in when the user asks for it, the others by themselves.
 import asyncio
+import contextlib
 import copy
 import base64
 import hashlib
@@ -401,6 +402,15 @@ def _steam_mode(tid):
     except OSError:
         return "auto"
     return value if value in STEAM_MODES else "auto"
+
+
+def _steam_short(tid):
+    """The game ran out of memory beside Steam, with the Kyty that is installed now (kytyps5-run.sh leaves the mark)."""
+    try:
+        mark = os.stat(os.path.join(kyty.SHARE, "memory", tid + ".short")).st_mtime
+        return mark > os.stat(os.path.join(kyty.KYTY_DIR, "kyty_emulator")).st_mtime
+    except OSError:
+        return False
 
 
 def _fps_cap(tid):
@@ -818,7 +828,8 @@ class Plugin(kyty.Plugin):
             g = await super().get_game(title_id)
             return g and {**g, "platform": "PS5", "fps_cap": await asyncio.to_thread(_fps_cap, title_id),
                          "upscale": await asyncio.to_thread(_ps5_upscale, title_id),
-                         "steam": await asyncio.to_thread(_steam_mode, title_id)}
+                         "steam": await asyncio.to_thread(_steam_mode, title_id),
+                         "steam_short": await asyncio.to_thread(_steam_short, title_id)}
         return {**g, "patches": 0, "addons": [], "addons_known": True, "game_running": kyty._game_running(),
                 "helix": os.path.exists(os.path.join(HELIX_DIR, "upscaler_vk.dll")),
                 "makes_frames": os.path.exists(os.path.join(HELIX_DIR, "release", "helixsr-scaler/OptiScaler/amd_fidelityfx_vk.dll")),
@@ -858,6 +869,8 @@ class Plugin(kyty.Plugin):
             return {"ok": False, "log": "unknown setting"}
         try:
             await asyncio.to_thread(_write_user, os.path.join(kyty.CONFIG_DIR, "steam", title_id), value + "\n")
+            with contextlib.suppress(OSError):  # chosen anew, tried anew
+                os.unlink(os.path.join(kyty.SHARE, "memory", title_id + ".short"))
         except OSError as e:
             decky.logger.exception("Steam during a PS5 game")
             return {"ok": False, "log": str(e)}

@@ -35,4 +35,38 @@ assert r[1] == 900 * MB - 3 * lean.CHUNK and r[2] == "the menu", r
 g = Group(100 * MB, 0); r = lean.squeeze(g.dir)
 assert g.asked == 0 and r[0] == r[1]
 lean.os.write = real
-sys.stdout.write("steam_lean: 4 checks passed\n")
+
+
+class Xserver(lean.Screen):
+    """gamescope's first X server: takes a size, unless the display is gone."""
+    def __init__(self, size):
+        super().__init__(":0", os.path.join(tempfile.mkdtemp(), "note"))
+        self.now, self.sizes, self.takes = size, [], True
+
+    def size(self):
+        return self.now
+
+    def set(self, size):
+        self.sizes.append(size)
+        if self.takes:
+            self.now = size
+        return self.takes
+
+
+lean.time.sleep = lambda seconds: None
+s = Xserver((3840, 2160)); s.shrink()
+assert s.sizes == [(1280, 720), (1920, 1080)] and s.noted()[0] == (3840, 2160), s.sizes
+s.shrink(); assert s.noted()[0] == (3840, 2160)     # again after the menu: its own size is not forgotten
+s.restore(); assert s.now == (3840, 2160) and not os.path.exists(s.note)
+s.restore(); assert s.now == (3840, 2160)           # the starter and steam_lean.py both do it
+s = Xserver((1280, 800)); s.shrink()
+assert s.now == (1280, 800), s.sizes                # a small screen keeps its size
+s = Xserver((1280, 720)); assert s.shrink() is None and not s.sizes
+s = Xserver((3440, 1440)); s.shrink(); assert s.now == (2580, 1080), s.now
+s = Xserver((3840, 2160)); s.shrink(); s.now = (2560, 1440); s.shrink(); s.restore()
+assert s.now == (2560, 1440), s.now                 # another size chosen in Steam's menu meanwhile
+s = Xserver((3840, 2160)); s.shrink(stop=lambda: os.path.exists(s.note) and os.unlink(s.note))
+assert s.now == (3840, 2160), s.now                 # the game ended while its picture was being changed
+s = Xserver((3840, 2160)); s.shrink(); s2 = Xserver((1920, 1080)); s2.note = s.note; s2.restore()
+assert s2.now == (3840, 2160)                       # steam_lean.py was killed: --restore finds the note
+sys.stdout.write("steam_lean: 14 checks passed\n")

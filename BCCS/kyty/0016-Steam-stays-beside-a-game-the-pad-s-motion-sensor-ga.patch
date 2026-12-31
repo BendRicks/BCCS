@@ -1,0 +1,622 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:40:18 +0100
+Subject: [PATCH] Steam stays beside a game; the pad's motion sensor; gamescope
+ puts the frames together
+
+Steam: it stays by default and is kept small, its screen at 1080 rows for as long as the game runs, squeezed before the start. Where
+the memory runs out beside it all the same, the game's next start is without Steam. The game's memory is kept out of the swap in the
+scope Steam starts it in too, and Steam's overlay is loaded into the game only, not into every helper of the script (0.4 MB of shared
+memory each). The performance overlay comes back with Steam where it was unloaded.
+Motion: Steam Input gives a game an Xbox pad without a sensor, so the sensor of the real pad is read beside it (hidraw, read only).
+Screen: gamescope is asked to put the frames together itself while a game runs. Shown directly, our picture (or, after a while, one of
+gamescope's own) needs 32 MB of the display's memory in one piece, and during a game there may be none: gamescope then ends, with Steam
+and the game.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   1 +
+ .../presentation/motion/bcps_motion.c         | 216 ++++++++++++++++++
+ .../presentation/motion/bcps_motion.h         |  28 +++
+ .../presentation/screen/bcps_screen.c         |  52 ++++-
+ src/graphics/presentation/window/window.cpp   |  10 +
+ src/libs/controller.cpp                       |   6 +
+ tools/kytyps5-native/kytyps5-run.sh           |  87 ++++---
+ 7 files changed, 363 insertions(+), 37 deletions(-)
+ create mode 100644 src/graphics/presentation/motion/bcps_motion.c
+ create mode 100644 src/graphics/presentation/motion/bcps_motion.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 82546a48..376b2262 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1017,6 +1017,7 @@ if(LINUX AND KYTY_XCB_FOUND)
+ 	target_sources(kyty_emulator PRIVATE
+ 		"${KYTY_SOURCE_DIR}/graphics/presentation/screen/bcps_gpu.c"
+ 		"${KYTY_SOURCE_DIR}/graphics/presentation/screen/bcps_screen.c"
++		"${KYTY_SOURCE_DIR}/graphics/presentation/motion/bcps_motion.c"
+ 		"${KYTY_SOURCE_DIR}/graphics/presentation/screen/no_helix.c"
+ 	)
+ 	target_compile_definitions(kyty_emulator PRIVATE KYTY_NATIVE_SCREEN=1)
+diff --git a/src/graphics/presentation/motion/bcps_motion.c b/src/graphics/presentation/motion/bcps_motion.c
+new file mode 100644
+index 00000000..e8b0bbac
+--- /dev/null
++++ b/src/graphics/presentation/motion/bcps_motion.c
+@@ -0,0 +1,216 @@
++// The motion sensor of the pad itself. Steam Input hands a game a pad without one, but the real pad's reports can be read by more than one
++// program (hidraw), so this only listens: nothing is sent to the pad, its buttons are Steam's business. Which pads: those whose reports are
++// known to carry the sensor and that SteamOS lets a player's programs read: DualShock 4, DualSense, Switch Pro, 8BitDo Ultimate 2 Wireless
++// in its D-input mode (in its Xbox mode it reports no motion at all).
++#define _GNU_SOURCE
++#include "bcps_motion.h"
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/hidraw.h>
++#include <math.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <time.h>
++#include <unistd.h>
++
++#define RAD (3.14159265f / 180.0f)
++#define G   9.80665f
++
++enum { NONE, DS4, DUALSENSE, SWITCH, BITDO };
++static int Kind(uint16_t vendor, uint16_t product) {
++	if (vendor == 0x054c) return product == 0x05c4 || product == 0x09cc || product == 0x0ba0 ? DS4 : product == 0x0ce6 || product == 0x0df2 ? DUALSENSE : NONE;
++	return vendor == 0x057e && product == 0x2009 ? SWITCH : vendor == 0x2dc8 && product == 0x6012 ? BITDO : NONE;
++}
++static int16_t At(const uint8_t* p) { return (int16_t)(p[0] | p[1] << 8); }
++
++bool MotionPadInit(MotionPad* p, uint16_t vendor, uint16_t product, bool bluetooth) {
++	const int kind = Kind(vendor, product);
++	*p = (MotionPad){.vendor = vendor, .product = product, .bluetooth = bluetooth};
++	const float gyro = kind == SWITCH ? 936.0f / 13371.0f : 2000.0f / 32767.0f, accel = kind == SWITCH || kind == BITDO ? 4096.0f : 8192.0f;
++	for (int i = 0; i < 3; i++) p->gyro_scale[i] = gyro * RAD, p->accel_scale[i] = G / accel;
++	return kind != NONE;
++}
++// Sony's pads carry their calibration: the turn rates and pulls they were tried with, and what they reported then.
++void MotionPadCalibrate(MotionPad* p, const uint8_t* r, int size) {
++	const int kind = Kind(p->vendor, p->product);
++	if ((kind != DS4 && kind != DUALSENSE) || size < 35) return;
++	const bool  apart = kind == DS4 && p->bluetooth && r[0] == 5; // all the plus values first, then all the minus ones
++	const float turn  = (float)At(r + 19) + (float)At(r + 21);
++	MotionPad   n     = *p;
++	for (int i = 0; i < 3; i++) {
++		const float zero = At(r + 1 + 2 * i), plus = At(r + (apart ? 7 + 2 * i : 7 + 4 * i)), minus = At(r + (apart ? 13 + 2 * i : 9 + 4 * i));
++		const float span = (plus > zero ? plus - zero : zero - plus) + (minus > zero ? minus - zero : zero - minus);
++		const float up = At(r + 23 + 4 * i), down = At(r + 25 + 4 * i), two_g = up - down;
++		if (!(span > 0) || turn / span < 0.03f || turn / span > 0.12f || two_g < 8192.0f || two_g > 32000.0f) return; // a copy with rubbish in it
++		n.gyro_scale[i]  = turn / span * RAD;
++		n.accel_scale[i] = 2.0f * G / two_g, n.accel_zero[i] = up - two_g / 2.0f;
++	}
++	*p = n, p->factory = true;
++}
++// A sensor that lies still reports some small turn all the same; a game would drift with it. Learnt whenever nothing moves for a second.
++static void Still(MotionPad* p, const float v[3], uint64_t now) {
++	bool moves = false;
++	for (int i = 0; i < 3; i++) {
++		if (!p->still || v[i] < p->low[i]) p->low[i] = v[i];
++		if (!p->still || v[i] > p->high[i]) p->high[i] = v[i];
++		p->sum[i] = p->still ? p->sum[i] + v[i] : v[i];
++		moves |= p->high[i] - p->low[i] > 1.5f * RAD || v[i] > 6.0f * RAD || v[i] < -6.0f * RAD;
++	}
++	if (!p->still++) p->still_from = now;
++	if (!moves && (now - p->still_from < 1000000 || p->still < 50)) return;
++	for (int i = 0; !moves && i < 3; i++) p->zero[i] = p->sum[i] / (float)p->still;
++	p->still = 0;
++}
++bool MotionPadRead(MotionPad* p, const uint8_t* r, int size, uint64_t now, float gyro[3], float accel[3]) {
++	int       at   = -1, samples = 1;
++	const int kind = Kind(p->vendor, p->product);
++	switch (kind) {
++	case DS4: at = size >= 64 && r[0] == 0x01 ? 13 : size >= 64 && r[0] == 0x11 ? 15 : -1; break;
++	case DUALSENSE: at = size >= 64 && r[0] == 0x01 ? 16 : size >= 64 && r[0] == 0x31 ? 17 : -1; break;
++	case SWITCH: at = size >= 49 && r[0] == 0x30 ? 13 : -1, samples = 3; break;
++	case BITDO: at = size >= 34 && (r[0] == 0x01 || r[0] == 0x03 || r[0] == 0x04) ? 15 : -1; break;
++	default: break;
++	}
++	if (at < 0) return false;
++	float g[3] = {0}, a[3] = {0};
++	for (int k = 0; k < samples; k++) {
++		const uint8_t* s = r + at + 12 * k;
++		for (int i = 0; i < 3; i++) {
++			g[i] += At(s + (kind == DS4 || kind == DUALSENSE ? 0 : 6) + 2 * i) / (float)samples;
++			a[i] += At(s + (kind == DS4 || kind == DUALSENSE ? 6 : 0) + 2 * i) / (float)samples;
++		}
++	}
++	bool silent = true; // switched off, as a Switch Pro is until Steam wants it
++	for (int i = 0; i < 3; i++) silent &= g[i] == 0 && a[i] == 0;
++	if (silent) return false;
++	if (kind == SWITCH || kind == BITDO) { // theirs: x away from the player, y to the left
++		const float gx = g[0], ax = a[0];
++		g[0] = -g[1], g[1] = g[2], g[2] = -gx;
++		a[0] = -a[1], a[1] = a[2], a[2] = -ax;
++	}
++	for (int i = 0; i < 3; i++) g[i] *= p->gyro_scale[i], accel[i] = (a[i] - p->accel_zero[i]) * p->accel_scale[i];
++	Still(p, g, now);
++	for (int i = 0; i < 3; i++) gyro[i] = g[i] - p->zero[i];
++	return true;
++}
++
++static struct {
++	MotionSink  sink;
++	atomic_bool off;
++} s;
++typedef struct {
++	int       fd;
++	char      name[16];
++	MotionPad pad;
++} Open;
++enum { PADS = 4 };
++
++static uint64_t Now(void) {
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
++}
++static bool Identity(const char* name, unsigned* bus, unsigned* vendor, unsigned* product) {
++	char path[96], line[128];
++	snprintf(path, sizeof path, "/sys/class/hidraw/%.15s/device/uevent", name);
++	FILE* f  = fopen(path, "re");
++	bool  ok = false;
++	while (f && !ok && fgets(line, sizeof line, f)) ok = sscanf(line, "HID_ID=%x:%x:%x", bus, vendor, product) == 3;
++	if (f) fclose(f);
++	return ok;
++}
++static void Look(Open* o) {
++	DIR* d = opendir("/sys/class/hidraw");
++	if (!d) return;
++	for (struct dirent* e; (e = readdir(d));) {
++		unsigned bus, vendor, product;
++		int      free = -1;
++		bool     have = strncmp(e->d_name, "hidraw", 6) != 0 || strlen(e->d_name) >= sizeof o->name;
++		for (int i = PADS; i--;) {
++			if (o[i].fd < 0) free = i;
++			else have |= !strcmp(o[i].name, e->d_name);
++		}
++		MotionPad p;
++		if (have || free < 0 || !Identity(e->d_name, &bus, &vendor, &product) || !MotionPadInit(&p, (uint16_t)vendor, (uint16_t)product, bus == 5)) continue;
++		char path[32];
++		snprintf(path, sizeof path, "/dev/%.15s", e->d_name);
++		int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++		if (fd < 0) fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++		if (fd < 0) continue;
++		if (vendor == 0x054c) {
++			uint8_t   r[64] = {Kind((uint16_t)vendor, (uint16_t)product) == DS4 && bus != 5 ? 2 : 5};
++			const int n     = ioctl(fd, HIDIOCGFEATURE(sizeof r), r);
++			if (n > 0) MotionPadCalibrate(&p, r, n);
++		}
++		o[free] = (Open){.fd = fd, .pad = p};
++		strcpy(o[free].name, e->d_name);
++		fprintf(stderr, "[motion] pad %04x:%04x over %s%s\n", vendor, product, bus == 5 ? "Bluetooth" : "USB", p.factory ? ", calibrated" : "");
++	}
++	closedir(d);
++}
++// BCPS_MOTION_TEST=<degrees>:<seconds>: no pad; one that is turned to the left and back, so far and as often. For the way into the game.
++static void Swing(const char* how) {
++	float far = 30, every = 4;
++	sscanf(how, "%f:%f", &far, &every);
++	for (const uint64_t from = Now();; usleep(4000)) {
++		const float x = 2.0f * 3.14159265f * (float)(Now() - from) * 1e-6f / every;
++		s.sink((float[3]){0, far * RAD * 2.0f * 3.14159265f / every * cosf(x), 0}, (float[3]){0, G, 0}, Now());
++	}
++}
++static void* Follow(void* unused) {
++	(void)unused;
++	pthread_setname_np(pthread_self(), "BCPS:Motion");
++	const char* test = getenv("BCPS_MOTION_TEST");
++	if (test) Swing(test);
++	Open     o[PADS];
++	uint64_t looked = 0, from[PADS] = {0}, said = 0;
++	float    gyro[3], accel[3] = {0, G, 0};
++	bool     turns = false;
++	int      lead = -1; // one pad moves the game: the first that reports motion, until it is gone
++	for (int i = 0; i < PADS; i++) o[i].fd = -1;
++	for (;;) {
++		const uint64_t now = Now();
++		if (!looked || now - looked > 2000000) Look(o), looked = now;
++		struct pollfd f[PADS];
++		for (int i = 0; i < PADS; i++) f[i] = (struct pollfd){.fd = o[i].fd, .events = POLLIN};
++		(void)poll(f, PADS, turns ? 100 : 2000);
++		// Gone or silent in the middle of a turn: a game would go on turning for good.
++		if (turns && (lead < 0 || Now() - from[lead] > 200000)) turns = false, s.sink((float[3]){0}, accel, Now());
++		for (int i = 0; i < PADS; i++) {
++			if (o[i].fd < 0 || !f[i].revents) continue;
++			uint8_t r[128];
++			ssize_t n;
++			bool    got = false;
++			while ((n = read(o[i].fd, r, sizeof r)) > 0) got |= MotionPadRead(&o[i].pad, r, (int)n, Now(), gyro, accel); // the newest counts
++			if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
++				close(o[i].fd), o[i].fd = -1;
++				if (lead == i) lead = -1;
++				continue;
++			}
++			if (!got) continue;
++			if (lead < 0) {
++				lead = i;
++				if (said++ < 20) fprintf(stderr, "[motion] the pad reports it\n");
++			}
++			// Pads report up to 1000 times a second, a console reads 250.
++			if (lead == i && !atomic_load(&s.off) && Now() - from[i] >= 3500) from[i] = Now(), turns = true, s.sink(gyro, accel, from[i]);
++		}
++	}
++	return NULL;
++}
++void MotionWanted(bool on) { atomic_store(&s.off, !on); }
++void MotionStart(MotionSink sink) {
++	static atomic_flag once = ATOMIC_FLAG_INIT;
++	const char*        e    = getenv("BCPS_MOTION");
++	if ((e && *e == '0') || atomic_flag_test_and_set(&once)) return;
++	s.sink = sink;
++	pthread_t t;
++	if (!pthread_create(&t, NULL, Follow, NULL)) pthread_detach(t);
++}
+diff --git a/src/graphics/presentation/motion/bcps_motion.h b/src/graphics/presentation/motion/bcps_motion.h
+new file mode 100644
+index 00000000..9bfb6017
+--- /dev/null
++++ b/src/graphics/presentation/motion/bcps_motion.h
+@@ -0,0 +1,28 @@
++// The motion sensor of the pad itself, beside Steam Input. Steam gives a game a pad of its own that has none.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++// gyro in rad/s, accel in m/s2, both as a console's pad has them: x to the right, y up, z towards the player.
++typedef void (*MotionSink)(const float gyro[3], const float accel[3], uint64_t time_us);
++// Looks for a pad and follows it, on a thread of its own. Only the first call counts. BCPS_MOTION=0: does nothing.
++void MotionStart(MotionSink sink);
++// off: the pad the game has brings its own.
++void MotionWanted(bool on);
++
++typedef struct {
++	uint16_t vendor, product;
++	bool     bluetooth, factory; // factory: the pad's own calibration is known
++	float    gyro_scale[3], accel_scale[3], accel_zero[3]; // rad/s and m/s2 for one step
++	float    zero[3], low[3], high[3], sum[3];             // what it reports lying still
++	uint32_t still;
++	uint64_t still_from;
++} MotionPad;
++bool MotionPadInit(MotionPad* p, uint16_t vendor, uint16_t product, bool bluetooth);
++void MotionPadCalibrate(MotionPad* p, const uint8_t* report, int size);
++bool MotionPadRead(MotionPad* p, const uint8_t* report, int size, uint64_t time_us, float gyro[3], float accel[3]);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/graphics/presentation/screen/bcps_screen.c b/src/graphics/presentation/screen/bcps_screen.c
+index 29c7264a..729b1645 100644
+--- a/src/graphics/presentation/screen/bcps_screen.c
++++ b/src/graphics/presentation/screen/bcps_screen.c
+@@ -618,6 +618,50 @@ static Screen* FreeScreen(const Screen* but) { // waits up to 12 ms: a window th
+ 		(void)poll(&p, 1, left < 2 ? 2 : (int)left);
+ 	}
+ }
++// gamescope can hand our picture to the display as it is while nothing lies over it. The display reads only from its own 512 MB, a picture in one
++// piece of 32 MB, and during a game there is none to be had: the tables of the game's memory lie all over the place and cannot be moved. "Failed
++// to pin framebuffer with error -12", and gamescope ends, with Steam and the game: when the performance overlay went off after a minute, or, with
++// our pictures safe there from the start, for one of its own that Steam's menu had pushed out meanwhile. Where it goes well, a picture in ordinary
++// memory is copied there and back for every frame, 3.7 GB a second. So gamescope is asked to put the frames together itself for as long as a game
++// runs, as it does under the overlay: about 2 ms of the GPU, and its own pictures stay in use and in place. The starter takes the word back when
++// the game is gone: before that its last picture would go to the display after all. BCPS_SCREEN_DIRECT=1: gamescope's own choice.
++static struct {
++	xcb_connection_t* x;
++	xcb_window_t      root;
++	xcb_atom_t        atom; // 0: no gamescope
++} g_compose;
++static void ComposeSet(void) {
++	const uint32_t on = 1;
++	xcb_change_property(g_compose.x, XCB_PROP_MODE_REPLACE, g_compose.root, g_compose.atom, XCB_ATOM_CARDINAL, 32, 1, &on);
++	free(xcb_get_input_focus_reply(g_compose.x, xcb_get_input_focus(g_compose.x), NULL)); // it has it before the next picture
++}
++static void ComposeStart(void) {
++	static const char name[] = "GAMESCOPE_COMPOSITE_FORCE";
++	const char *d = getenv("BCCS_ROOT_DISPLAY"), *own = getenv("BCPS_SCREEN_DIRECT");
++	if (g_compose.x || (own && *own == '1')) return;
++	g_compose.x = xcb_connect(d && *d ? d : ":0", NULL); // gamescope's first X server: there it listens
++	if (xcb_connection_has_error(g_compose.x)) return;
++	g_compose.root = xcb_setup_roots_iterator(xcb_get_setup(g_compose.x)).data->root;
++	xcb_intern_atom_reply_t* a = xcb_intern_atom_reply(g_compose.x, xcb_intern_atom(g_compose.x, 1, sizeof name - 1, name), NULL);
++	g_compose.atom = a ? a->atom : 0;
++	free(a);
++	if (!g_compose.atom) return;
++	const uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
++	xcb_change_window_attributes(g_compose.x, g_compose.root, XCB_CW_EVENT_MASK, &mask);
++	ComposeSet();
++	fprintf(stderr, "[screen] gamescope puts the frames together\n");
++}
++static void Compose(void) { // Steam writes the same word when its settings change
++	if (!g_compose.atom || xcb_connection_has_error(g_compose.x)) return;
++	bool look = false;
++	for (xcb_generic_event_t* e; (e = xcb_poll_for_event(g_compose.x)); free(e))
++		look |= (e->response_type & 127) == XCB_PROPERTY_NOTIFY && ((xcb_property_notify_event_t*)e)->atom == g_compose.atom;
++	if (!look) return;
++	xcb_get_property_reply_t* p = xcb_get_property_reply(g_compose.x, xcb_get_property(g_compose.x, 0, g_compose.root, g_compose.atom, XCB_ATOM_CARDINAL, 0, 1), NULL);
++	const bool on = p && xcb_get_property_value_length(p) >= 4 && *(uint32_t*)xcb_get_property_value(p);
++	free(p);
++	if (!on) ComposeSet();
++}
+ static void DropScreens(void) {
+ 	for (int i = 0; i < SCREENS; i++) {
+ 		if (s.screen[i].pixmap) xcb_free_pixmap(s.x, s.screen[i].pixmap);
+@@ -645,9 +689,7 @@ static int Screens(uint32_t w, uint32_t h) {
+ 	s.pitch = mod ? (w + 127) & ~127u : (w + 63) & ~63u;
+ 	const uint64_t size = (uint64_t)s.pitch * (mod ? (h + 127) & ~127u : h) * 4;
+ 	s.screens = *s.hx.frames ? SCREENS : 4;
+-	// Not in the 512 MB of the display. gamescope draws our picture into one of its own, and only that is shown. Four of ours at 4K filled the
+-	// place to 472 MB, the kernel moved gamescope's idle ones out, and now and then found no 33 MB in one piece to take one back: "Failed to
+-	// pin framebuffer with error -12", at which gamescope ends, with Steam and the game. Twice in some 300 starts. BCPS_SCREEN_VRAM=1: there.
++	// Not in the 512 MB of the display: gamescope draws them into pictures of its own (Compose). BCPS_SCREEN_VRAM=1: there.
+ 	const char* const where = getenv("BCPS_SCREEN_VRAM");
+ 	const bool        vram = where && *where == '1';
+ 	for (uint32_t i = 0; i < s.screens; i++) {
+@@ -685,6 +727,7 @@ static int OpenAll(const char* display, uint32_t window) {
+ 	free(xcb_present_query_version_reply(s.x, xcb_present_query_version(s.x, 1, 2), NULL));
+ 	if (old) return Say("the X server's DRI3 is older than 1.2");
+ 	s.window = window;
++	ComposeStart();
+ 	xcb_get_geometry_reply_t* g = xcb_get_geometry_reply(s.x, xcb_get_geometry(s.x, window), NULL);
+ 	if (!g) return Say("no window %#x", window);
+ 	s.depth = g->depth;
+@@ -716,6 +759,8 @@ static void CloseAll(void) {
+ 		if (s.ev) xcb_unregister_for_special_event(s.x, s.ev);
+ 		xcb_disconnect(s.x);
+ 	}
++	if (g_compose.x) xcb_disconnect(g_compose.x);
++	memset(&g_compose, 0, sizeof g_compose);
+ 	GpuClose();
+ 	for (int i = 0; i < P_N; i++) prog[i].va = 0;
+ 	const pthread_mutex_t l = s.lock;
+@@ -870,6 +915,7 @@ static void Send(Screen* o, uint64_t beat) { // to be shown at BEAT, 0: the next
+ }
+ static int Show(const BcpsScreenPic* pic, bool again, uint32_t w, uint32_t h, const BcpsScreenOver* over, uint8_t* grab) {
+ 	if (!s.open || !w || !h || w > 8192 || h > 8192 || Screens(w, h)) return -1;
++	Compose();
+ 	s.use++;
+ 	const double t0 = Now();
+ 	if (again && !s.last) again = false; // nothing yet, or the window has another size: black
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index fc373863..35ba4328 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -20,6 +20,7 @@
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/renderDoc.h"
+ #include "graphics/presentation/gameMenu.h"
++#include "graphics/presentation/motion/bcps_motion.h"
+ #include "graphics/presentation/systemOverlay.h"
+ #include "graphics/presentation/window/hostInput.h"
+ #include "graphics/presentation/window/windowInternal.h"
+@@ -825,6 +826,15 @@ static void WindowCreate(WindowContext& context) {
+ 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+ 		EXIT("%s\n", SDL_GetError());
+ 	}
++#ifdef KYTY_NATIVE_SCREEN
++	// The motion sensor of the real pad: the one Steam Input gives a game has none.
++	MotionStart([](const float gyro[3], const float accel[3], uint64_t time_us) {
++		if (const int id = Controller::GetActiveControllerId(); id != -1) {
++			Controller::SetSensor(id, Controller::Sensor::Accel, accel, time_us);
++			Controller::SetSensor(id, Controller::Sensor::Gyro, gyro, time_us);
++		}
++	});
++#endif
+ 
+ 	LOGF("WindowCreate(): width = %d, height = %d\n", width, height);
+ 
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index 317552df..c5122a9e 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -1,4 +1,5 @@
+ #include "libs/controller.h"
++#include "graphics/presentation/motion/bcps_motion.h"
+ 
+ #include <SDL3/SDL.h>
+ #include <chrono>
+@@ -608,6 +609,11 @@ void GameController::SetDevices(int active_id) {
+ 			if (const auto& color = Config::GetControllerColor()) {
+ 				SetHostPadLED(pad, (*color)[0], (*color)[1], (*color)[2]);
+ 			}
++#ifdef KYTY_NATIVE_SCREEN
++			if (g_players[0].get() == this) {
++				MotionWanted(!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO));
++			}
++#endif
+ 			for (auto sensor: {SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO}) {
+ 				if (SDL_GamepadHasSensor(pad, sensor) &&
+ 				    !SDL_SetGamepadSensorEnabled(pad, sensor, true)) {
+diff --git a/tools/kytyps5-native/kytyps5-run.sh b/tools/kytyps5-native/kytyps5-run.sh
+index c4aed20e..e41b2d54 100755
+--- a/tools/kytyps5-native/kytyps5-run.sh
++++ b/tools/kytyps5-native/kytyps5-run.sh
+@@ -2,9 +2,8 @@
+ # Plays a PS5 game in KytyPS5-Native from a Steam shortcut (the Decky plugin adds them).
+ # Usage (Steam launch options): kytyps5-run.sh "<game folder or .zar>" [--keep-steam] [--console-language=<0-29>]
+ #
+-# By default Steam is unloaded while the game runs: Steam and its web helpers hold 2-3 GB of RAM that a
+-# big PS5 game needs (Gran Turismo 7 uses ~12.6 of 14.8 GB). It comes back on any exit. --keep-steam
+-# leaves Steam running (enough for smaller games; its overlay and menu stay).
++# Steam stays while the game runs, with its menu and Steam Input, and is kept small (steam_lean.py): of the 2-3 GB it
++# holds otherwise some 0.5 GB are left. Where that is not enough it is unloaded and comes back on any exit.
+ # With Steam unloaded, Decky's plugins are turned off too, through Decky's own disable call (the one its
+ # plugin menu makes), and back on when the game is left: kytyps5-decky.py. ~/.config/KytyPS5-Native/keep-plugins
+ # lists plugin names to leave on (one a line; * leaves them all on). KytyPS5-Native itself always stays on.
+@@ -25,10 +24,14 @@
+ # over the global one. The plugin writes them.
+ # ~/.config/KytyPS5-Native/fps-cap/<title id>: the game's limit of frames per second, 10 to 360 (KYTY_FPS_CAP).
+ # ~/.config/KytyPS5-Native/steam/<title id>: keep (as --keep-steam), unload, or auto, which is what a missing file means:
+-# Steam stays with a game that left KEEP_FROM MB free on every start without it; ~/.local/share/KytyPS5-Native/memory/<title id>
+-# has what was free at least. A Steam that stays is kept small by steam_lean.py, when that is here.
++# Steam stays, unless the game ran out of memory beside it once, with this build of Kyty. ~/.local/share/KytyPS5-Native/memory/<title id>
++# has what was free at least, <title id>.short is there after such a run. Without steam_lean.py auto unloads Steam.
+ # Saves: ~/.local/share/KytyPS5-Native/data. Log: ~/.local/share/KytyPS5-Native/logs/<title id>.log
+ set -u
++# Steam has its overlay loaded into every program (LD_PRELOAD), and each one, a sleep too, then leaves 0.4 MB of shared memory
++# behind until the game ends: 250 MB in the first 100 seconds. Only the game gets it.
++export BCCS_PRELOAD=${BCCS_PRELOAD-${LD_PRELOAD:-}}
++unset LD_PRELOAD
+ HERE=$(cd "$(dirname "$0")" && pwd)
+ EMU=$HERE/kyty_emulator
+ GAME=${1:?game folder}
+@@ -53,14 +56,11 @@ CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/KytyPS5-Native
+ SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/KytyPS5-Native
+ mkdir -p "$SHARE/data" "$SHARE/logs" "$SHARE/memory"
+ LOG=$SHARE/logs/$TITLE.log
+-KEEP_FROM=1800
++SHORT=$SHARE/memory/$TITLE.short
+ case $(head -1 "$CONFIG/steam/$TITLE" 2>/dev/null | tr -d '[:space:]') in
+ keep) KEEP_STEAM=1 ;;
+ unload) KEEP_STEAM=0 ;;
+-*)
+-	left=$(head -1 "$SHARE/memory/$TITLE" 2>/dev/null | tr -d '[:space:]')
+-	case $left in *[!0-9]* | "") ;; *) [ "$left" -ge "$KEEP_FROM" ] && [ -f "$HERE/steam_lean.py" ] && KEEP_STEAM=1 ;; esac
+-	;;
++*) [ -f "$HERE/steam_lean.py" ] && ! [ "$SHORT" -nt "$EMU" ] && KEEP_STEAM=1 ;;
+ esac
+ ADDCONT_ARGS=()
+ if [ -f "$CONFIG/addcont/$TITLE" ]; then
+@@ -113,18 +113,24 @@ esac
+ # Kyty reads gamescope's state (VRR, refresh rate) on the root one too.
+ export DISPLAY=${DISPLAY:-:1}
+ export KYTYPS5_ROOT_DISPLAY=${KYTYPS5_ROOT_DISPLAY:-:0}
+-# Steam opens its own menu with the pad's middle button; Kyty's stays on View + Menu and F10.
++# Steam opens its own menu with the pad's middle button; Kyty's stays on F10.
+ [ "$KEEP_STEAM" = 1 ] && export KYTY_MENU_GUIDE=0
+ ROOT_DISPLAY=$KYTYPS5_ROOT_DISPLAY
++export BCCS_ROOT_DISPLAY=$ROOT_DISPLAY
+ 
+ # Steam stays: the game gets a scope of its own, out of Steam's cgroup, so that Steam's memory can be given back
+ # without the game's (steam_lean.py). It keeps its place in Steam's process tree, and its memory stays in RAM as below.
+-if [ "$KEEP_STEAM" = 1 ] && [ -z "${KYTYPS5_SCOPE:-}" ] && grep -q steam-launcher.service /proc/self/cgroup; then
++# Newer Steams start every game in a scope already, app-steam-app<id>-<pid>.scope: there only the swap is left to set.
++if [ "$KEEP_STEAM" = 1 ] && [ -z "${KYTYPS5_SCOPE:-}" ]; then
+ 	export KYTYPS5_SCOPE=1
+ 	swap=MemorySwapMax=0
+ 	[ "${KYTYPS5_SWAP:-0}" = 1 ] && swap=MemorySwapMax=infinity
+-	systemctl --user show -p Version >/dev/null 2>&1 &&
++	scope=$(sed -n 's/.*\/\(app-steam-app[^/]*\.scope\)$/\1/p' /proc/self/cgroup | head -1)
++	if [ -n "$scope" ]; then
++		systemctl --user set-property --runtime "$scope" "$swap" 2>/dev/null
++	elif grep -q steam-launcher.service /proc/self/cgroup && systemctl --user show -p Version >/dev/null 2>&1; then
+ 		exec systemd-run --user --scope --quiet --collect -p "$swap" "$0" "$@"
++	fi
+ fi
+ 
+ # One game at a time: two Kyty on the native path fight over the same GPU queues. The lock is held
+@@ -159,7 +165,7 @@ if [ -n "${KYTYPS5_DETACHED:-}" ]; then
+ 	# timeout keeps a Decky that does not answer from holding Steam back.
+ 	restore_steam() {
+ 		systemd-run --user --collect --quiet /bin/sh -c \
+-			'timeout 90 python3 "$1" enable >> "$2" 2>&1; systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service' \
++			'timeout 90 python3 "$1" enable >> "$2" 2>&1; systemctl --user unmask --runtime steam-launcher.service; systemctl --user start steam-launcher.service; systemctl --user start gamescope-mangoapp.service 2>/dev/null' \
+ 			sh "$HERE/kytyps5-decky.py" "$LOG"
+ 	}
+ 	trap restore_steam EXIT
+@@ -216,16 +222,27 @@ upscale=$(head -1 "$CONFIG/upscale/$TITLE" 2>/dev/null | tr -d '[:space:]')
+ : "${GAMESCOPE_WAYLAND_DISPLAY:=$(sed -n 's/^GAMESCOPE_WAYLAND_DISPLAY=//p' \
+ 	"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gamescope-environment" 2>/dev/null)}"
+ export GAMESCOPE_WAYLAND_DISPLAY
++# Kyty asks gamescope to put every frame together itself (bcps_screen.c). That is taken back here, when its window is gone.
++composed() { DISPLAY=$ROOT_DISPLAY xprop -root GAMESCOPE_COMPOSITE_FORCE 2>/dev/null | sed -n 's/.*= \([0-9]*\)$/\1/p'; }
++COMPOSED=$(composed)
++composed_back() {
++	[ "$(composed)" = "$COMPOSED" ] || DISPLAY=$ROOT_DISPLAY xprop -root -f GAMESCOPE_COMPOSITE_FORCE 32c -set GAMESCOPE_COMPOSITE_FORCE "${COMPOSED:-0}" 2>/dev/null
++}
+ hdr_only_for_hdr() {
+ 	[ -n "$GAMESCOPE_WAYLAND_DISPLAY" ] && command -v gamescopectl >/dev/null &&
+ 		timeout 5 gamescopectl hdr_content_driven "$1" >/dev/null 2>&1 9>&-
+ }
+ if [ -n "${KYTYPS5_DETACHED:-}" ]; then
+-	trap 'hdr_only_for_hdr 0; restore_steam' EXIT
+-	trap 'trap - EXIT; hdr_only_for_hdr 0; restore_steam; exit 143' TERM INT HUP
++	trap 'composed_back; hdr_only_for_hdr 0; restore_steam' EXIT
++	trap 'trap - EXIT; composed_back; hdr_only_for_hdr 0; restore_steam; exit 143' TERM INT HUP
+ else
+-	trap 'hdr_only_for_hdr 0' EXIT
++	LEAN=
++	[ -f "$HERE/steam_lean.py" ] && steam_unit_active && LEAN=1
++	lean() { [ -z "$LEAN" ] || BCCS_ROOT_DISPLAY=$ROOT_DISPLAY python3 "$HERE/steam_lean.py" "$@" 9>&-; }
++	trap 'composed_back; lean --restore; hdr_only_for_hdr 0' EXIT
+ 	trap 'exit 143' TERM INT HUP
++	# The game takes the console's whole memory as it starts: the room is made before.
++	lean --before "$LOG"
+ fi
+ hdr_only_for_hdr 1
+ 
+@@ -262,6 +279,9 @@ done
+ 	notice "KytyPS5-Native update available" "$(head -1 "$CONFIG/update-available"): update it in the Decky plugin"
+ [ -n "$NOTICE_TITLES" ] && export KYTY_NOTICE_TITLE="$NOTICE_TITLES" KYTY_NOTICE_TEXT="$NOTICE_TEXTS"
+ 
++oom_kills() { sed -n 's/^oom_kill //p' /proc/vmstat; }
++OOM_FROM=$(oom_kills)
++LOG_FROM=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+ MARKER=$SHARE/data/.exit-$TITLE
+ rm -f "$MARKER" "$VIDEO_FLAG"
+ front "$GAME_APPID"
+@@ -285,27 +305,21 @@ front "$GAME_APPID"
+ 	elif [ -f "$PRESENT" ]; then
+ 		echo "present mode in $PRESENT is '$present_mode', not Fifo, Mailbox or Immediate: left out"
+ 	fi
+-	SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
++	LD_PRELOAD=$BCCS_PRELOAD SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 KYTY_EXIT_MARKER="$MARKER" KYTY_GAMESCOPE_APPID=$GAME_APPID "$EMU" --game "$GAME" \
+ 		--screen-width "${SCREEN%x*}" --screen-height "${SCREEN#*x}" --fullscreen --no-splash --skip-notice-screen $LANGUAGE_ARGS \
+ 		"${ADDCONT_ARGS[@]}" "${PATCH_ARGS[@]}" "${PRESENT_ARGS[@]}" "${VBLANK_ARGS[@]}"
+ 	echo "== exit=$?"
+ } >> "$LOG" 2>&1 &
+ EMUPID=$!
+-if [ -n "${KYTYPS5_DETACHED:-}" ]; then
+-	# What the game left free at least, for "auto" above. The first three minutes say nothing.
+-	( low=999999 n=0
+-	while sleep 5 && kill -0 $EMUPID 2>/dev/null; do
+-		free=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+-		[ "$free" -lt "$low" ] && low=$free
+-		n=$((n + 1))
+-		[ $n -ge 36 ] && [ $((n % 12)) = 0 ] && {
+-			was=$(cat "$SHARE/memory/$TITLE" 2>/dev/null)
+-			[ "${was:-999999}" -gt "$low" ] && echo "$low" > "$SHARE/memory/$TITLE"
+-		}
+-	done ) 9>&- &
+-elif [ -f "$HERE/steam_lean.py" ] && steam_unit_active; then
+-	BCCS_ROOT_DISPLAY=$ROOT_DISPLAY python3 "$HERE/steam_lean.py" $EMUPID "$LOG" 9>&- &
+-fi
++# What was free at least; the first three minutes say nothing.
++( low=999999 n=0
++while sleep 5 && kill -0 $EMUPID 2>/dev/null; do
++	free=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
++	[ "$free" -lt "$low" ] && low=$free
++	n=$((n + 1))
++	[ $n -ge 36 ] && [ $((n % 12)) = 0 ] && echo "$low" > "$SHARE/memory/$TITLE"
++done ) 9>&- &
++[ -n "${KYTYPS5_DETACHED:-}" ] || lean $EMUPID "$LOG" &
+ # The exit video starts as soon as the user leaves from the menu, while the game shuts down.
+ ( while :; do
+ 	[ -e "$MARKER" ] && { play_video "$CONFIG/exit.webm"; rm -f "$MARKER"; break; }
+@@ -315,9 +329,14 @@ done ) &
+ WATCH=$!
+ # Without Steam nothing else sets the base layer; keep the game in front unless the user left or a
+ # video plays.
+-while kill -0 $EMUPID 2>/dev/null; do
++while [ -n "${KYTYPS5_DETACHED:-}" ] && kill -0 $EMUPID 2>/dev/null; do
+ 	sleep 2
+ 	[ ! -e "$MARKER" ] && [ ! -e "$VIDEO_FLAG" ] && front "$GAME_APPID"
+ done
+ wait $EMUPID
++# Ended by the system for want of memory, or Kyty could not get the console's memory whole: next time without Steam.
++if [ -z "${KYTYPS5_DETACHED:-}" ] && { [ "$(oom_kills)" != "$OOM_FROM" ] || tail -c +$((LOG_FROM + 1)) "$LOG" | grep -q 'NOT PS5 MODE'; }; then
++	touch "$SHORT"
++	echo "== the memory was short beside Steam: the next start is without it" >> "$LOG"
++fi
+ wait $WATCH
+-- 
+2.55.0
+

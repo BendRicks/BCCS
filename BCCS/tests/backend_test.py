@@ -189,6 +189,14 @@ async def test():
     ok("Steam beside a PS5 game: by memory at first", (await p.get_game("PPSA00001"))["steam"] == "auto")
     ok("Steam beside a PS5 game", (await p.set_steam_mode("PPSA00001", "keep"))["ok"] and (await p.get_game("PPSA00001"))["steam"] == "keep"
        and not (await p.set_steam_mode("PPSA00001", "x"))["ok"] and not (await p.set_steam_mode("../x", "keep"))["ok"])
+    short, program = os.path.join(k.SHARE, "memory", "PPSA00001.short"), os.path.join(k.KYTY_DIR, "kyty_emulator")
+    ok("no word of short memory at first", not (await p.get_game("PPSA00001"))["steam_short"])
+    put(short, b""), put(program, b""); now = os.stat(program).st_mtime
+    os.utime(short, (now + 5, now + 5))
+    ok("a game that ran out of memory beside Steam", (await p.get_game("PPSA00001"))["steam_short"])
+    os.utime(short, (now - 5, now - 5))
+    ok("a newer Kyty is tried anew", not (await p.get_game("PPSA00001"))["steam_short"])
+    ok("chosen anew, tried anew", (await p.set_steam_mode("PPSA00001", "auto"))["ok"] and not os.path.exists(short))
     card, blood = f"{home}/.config/BCCS/ps4/CUSA03173", f"{ps4_dir}/Bloodborne"
     old = open(card).read()
     for was, now in (("fps=0\nown=lift", "60"), ("fps=90\nown=keep", "own"), ("fps=45\nown=lift", "45"), ("fps=30\nown=keep", "30"), ("fps=60\nown=keep", "own"), ("fps=30", "30"),

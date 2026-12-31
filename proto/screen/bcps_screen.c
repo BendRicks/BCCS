@@ -618,6 +618,50 @@ static Screen* FreeScreen(const Screen* but) { // waits up to 12 ms: a window th
 		(void)poll(&p, 1, left < 2 ? 2 : (int)left);
 	}
 }
+// gamescope can hand our picture to the display as it is while nothing lies over it. The display reads only from its own 512 MB, a picture in one
+// piece of 32 MB, and during a game there is none to be had: the tables of the game's memory lie all over the place and cannot be moved. "Failed
+// to pin framebuffer with error -12", and gamescope ends, with Steam and the game: when the performance overlay went off after a minute, or, with
+// our pictures safe there from the start, for one of its own that Steam's menu had pushed out meanwhile. Where it goes well, a picture in ordinary
+// memory is copied there and back for every frame, 3.7 GB a second. So gamescope is asked to put the frames together itself for as long as a game
+// runs, as it does under the overlay: about 2 ms of the GPU, and its own pictures stay in use and in place. The starter takes the word back when
+// the game is gone: before that its last picture would go to the display after all. BCPS_SCREEN_DIRECT=1: gamescope's own choice.
+static struct {
+	xcb_connection_t* x;
+	xcb_window_t      root;
+	xcb_atom_t        atom; // 0: no gamescope
+} g_compose;
+static void ComposeSet(void) {
+	const uint32_t on = 1;
+	xcb_change_property(g_compose.x, XCB_PROP_MODE_REPLACE, g_compose.root, g_compose.atom, XCB_ATOM_CARDINAL, 32, 1, &on);
+	free(xcb_get_input_focus_reply(g_compose.x, xcb_get_input_focus(g_compose.x), NULL)); // it has it before the next picture
+}
+static void ComposeStart(void) {
+	static const char name[] = "GAMESCOPE_COMPOSITE_FORCE";
+	const char *d = getenv("BCCS_ROOT_DISPLAY"), *own = getenv("BCPS_SCREEN_DIRECT");
+	if (g_compose.x || (own && *own == '1')) return;
+	g_compose.x = xcb_connect(d && *d ? d : ":0", NULL); // gamescope's first X server: there it listens
+	if (xcb_connection_has_error(g_compose.x)) return;
+	g_compose.root = xcb_setup_roots_iterator(xcb_get_setup(g_compose.x)).data->root;
+	xcb_intern_atom_reply_t* a = xcb_intern_atom_reply(g_compose.x, xcb_intern_atom(g_compose.x, 1, sizeof name - 1, name), NULL);
+	g_compose.atom = a ? a->atom : 0;
+	free(a);
+	if (!g_compose.atom) return;
+	const uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+	xcb_change_window_attributes(g_compose.x, g_compose.root, XCB_CW_EVENT_MASK, &mask);
+	ComposeSet();
+	fprintf(stderr, "[screen] gamescope puts the frames together\n");
+}
+static void Compose(void) { // Steam writes the same word when its settings change
+	if (!g_compose.atom || xcb_connection_has_error(g_compose.x)) return;
+	bool look = false;
+	for (xcb_generic_event_t* e; (e = xcb_poll_for_event(g_compose.x)); free(e))
+		look |= (e->response_type & 127) == XCB_PROPERTY_NOTIFY && ((xcb_property_notify_event_t*)e)->atom == g_compose.atom;
+	if (!look) return;
+	xcb_get_property_reply_t* p = xcb_get_property_reply(g_compose.x, xcb_get_property(g_compose.x, 0, g_compose.root, g_compose.atom, XCB_ATOM_CARDINAL, 0, 1), NULL);
+	const bool on = p && xcb_get_property_value_length(p) >= 4 && *(uint32_t*)xcb_get_property_value(p);
+	free(p);
+	if (!on) ComposeSet();
+}
 static void DropScreens(void) {
 	for (int i = 0; i < SCREENS; i++) {
 		if (s.screen[i].pixmap) xcb_free_pixmap(s.x, s.screen[i].pixmap);
@@ -645,9 +689,7 @@ static int Screens(uint32_t w, uint32_t h) {
 	s.pitch = mod ? (w + 127) & ~127u : (w + 63) & ~63u;
 	const uint64_t size = (uint64_t)s.pitch * (mod ? (h + 127) & ~127u : h) * 4;
 	s.screens = *s.hx.frames ? SCREENS : 4;
-	// Not in the 512 MB of the display. gamescope draws our picture into one of its own, and only that is shown. Four of ours at 4K filled the
-	// place to 472 MB, the kernel moved gamescope's idle ones out, and now and then found no 33 MB in one piece to take one back: "Failed to
-	// pin framebuffer with error -12", at which gamescope ends, with Steam and the game. Twice in some 300 starts. BCPS_SCREEN_VRAM=1: there.
+	// Not in the 512 MB of the display: gamescope draws them into pictures of its own (Compose). BCPS_SCREEN_VRAM=1: there.
 	const char* const where = getenv("BCPS_SCREEN_VRAM");
 	const bool        vram = where && *where == '1';
 	for (uint32_t i = 0; i < s.screens; i++) {
@@ -685,6 +727,7 @@ static int OpenAll(const char* display, uint32_t window) {
 	free(xcb_present_query_version_reply(s.x, xcb_present_query_version(s.x, 1, 2), NULL));
 	if (old) return Say("the X server's DRI3 is older than 1.2");
 	s.window = window;
+	ComposeStart();
 	xcb_get_geometry_reply_t* g = xcb_get_geometry_reply(s.x, xcb_get_geometry(s.x, window), NULL);
 	if (!g) return Say("no window %#x", window);
 	s.depth = g->depth;
@@ -716,6 +759,8 @@ static void CloseAll(void) {
 		if (s.ev) xcb_unregister_for_special_event(s.x, s.ev);
 		xcb_disconnect(s.x);
 	}
+	if (g_compose.x) xcb_disconnect(g_compose.x);
+	memset(&g_compose, 0, sizeof g_compose);
 	GpuClose();
 	for (int i = 0; i < P_N; i++) prog[i].va = 0;
 	const pthread_mutex_t l = s.lock;
@@ -870,6 +915,7 @@ static void Send(Screen* o, uint64_t beat) { // to be shown at BEAT, 0: the next
 }
 static int Show(const BcpsScreenPic* pic, bool again, uint32_t w, uint32_t h, const BcpsScreenOver* over, uint8_t* grab) {
 	if (!s.open || !w || !h || w > 8192 || h > 8192 || Screens(w, h)) return -1;
+	Compose();
 	s.use++;
 	const double t0 = Now();
 	if (again && !s.last) again = false; // nothing yet, or the window has another size: black

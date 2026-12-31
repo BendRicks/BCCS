@@ -10,7 +10,7 @@ Open a game in Steam and go to the **BCCS** tab. The same page opens from the ga
 | **Upscaler** | *Off* (default) scales the game's 1080p picture to the screen. *FSR 1* is sharper, costs about 1 ms and works everywhere. *HelixSR (FSR 4)* shows clearly more detail for 3-4 ms per frame; in games without a 3D camera FSR 1 takes over |
 | **Upscaled to** | The height the upscaler produces: *By itself*, 2160, 1800 or 1440 lines. Fewer lines mean less load. *By itself* starts HelixSR at 1800 and goes down to 1440 while the GPU is short of time |
 | **Frame generation** | *Off* (default), *1 in 4*, *1 in 3* or *1 in 2* of the frames are generated, up to 60 fps in total. It sets the frame rate itself. Needs HelixSR installed |
-| **Steam while it runs** | *Keep it small* (default) makes Steam give back memory it isn't using, with its menu and gamepad layouts still there. *Leave it as it is* does nothing |
+| **Steam while it runs** | *Keep it small* (default): Steam draws its own screens at 1080p and gives back memory it isn't using. Its menu and Steam Input still work. *Leave it as it is* does nothing |
 | **Language** | The language the console reports to the game, Steam's by default. Many games ask only on the first start and keep the answer in the save: change it in the game's own options then |
 | **HDR of the TV** | *Off while it runs* (default) takes the TV out of HDR during the game and saves 2-3 ms per frame. The games themselves are SDR |
 
@@ -24,7 +24,7 @@ Some games wait inside their own code, and their 30 fps cap cannot be lifted fro
 |---|---|
 | **Frames per second, at most** | 30 to 120 in steps of 5. More than 60 needs a screen and a game that can do it |
 | **Upscaler** | *Off* (default) or *FSR 1* |
-| **Steam while it runs** | *By the game's memory* (default), *Keep it small* or *Unload it*. Without Steam the game gets the most memory, but there is no Steam menu |
+| **Steam while it runs** | *Keep it small* (default): Steam stays, draws its own screens at 1080p and gives back memory it isn't using. If a game runs out of memory anyway, its next start is without Steam. *Always keep it* never unloads it. *Unload it* leaves the game the most memory, but there is no Steam menu and no Steam Input |
 
 **Kernel config** in the plugin sets the memory limit and driver options KytyPS5-Native needs. Without them some games close on their own.
 
@@ -55,10 +55,23 @@ BCCS adds a layout called **PS4 or PS5 game (BCCS)** to Steam's templates and pi
 
 Change or delete any of it in Steam Input. If you pick another layout, BCCS leaves it alone.
 
+### Motion sensor
+
+Games get the motion of the gamepad's own sensor, next to Steam Input: nothing to switch on. BCCS only reads the sensor, everything else still goes through Steam Input. Hold the gamepad still for a moment after the game starts, that sets the zero.
+
+| Gamepad | Motion |
+|---|---|
+| DualShock 4, DualSense, DualSense Edge | yes |
+| Switch Pro Controller | yes |
+| 8BitDo Ultimate 2 Wireless | in D-input mode; in its Xbox mode it doesn't send any |
+| Xbox gamepads | they have no sensor |
+
+The code follows how these gamepads are documented and is tested with made-up data only. Reports from real ones are welcome.
+
 ### Good to know
 
 - With Steam Input turned off for a game, a DualShock 4 or DualSense talks to the game directly. This is untested
-- In PS5 games that run with Steam unloaded there is no Steam Input: buttons are as in the first table, and there is no swipe
+- If you choose to unload Steam for a PS5 game there is no Steam Input: buttons are as in the first table, and there is no swipe
 - F10 opens KytyPS5-Native's menu in PS5 games. The Guide button does too, but only while Steam is unloaded
 
 ## Mods

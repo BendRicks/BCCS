@@ -68,6 +68,8 @@ for f in "imgui_core.h imgui_core.cpp imgui_impl_soft.h imgui_impl_soft.cpp text
     copy(HERE / "native" / f, SRC / "imgui/renderer" / f)
 for f in "bcps_screen.h bcps_screen.c bcps_gpu.h bcps_gpu.c screen_cs.inc".split():
     copy(HERE.parent / "screen" / f, OUT / f, flat)
+for f in "bcps_motion.h bcps_motion.c".split():
+    copy(HERE.parent / "motion" / f, SRC / "input" / f)
 # HelixSR on our own GPU code; of Vulkan it takes the shapes of the structures (a header), nothing else.
 for f in "hx.h hx.c hx_cs.inc fg.h fg.c ffx_framegen.h hv.h hv.c pe_host.h pe_host.c ffx/ffx_upscale.h ffx/ffx_api.h ffx/ffx_api_types.h".split():
     copy(HERE.parent / "helix" / f, OUT / f.split("/")[-1], flat)
@@ -137,6 +139,22 @@ with File(SRC / "sdl_window.cpp") as f:
     f.sub('    SDL_SetNumberProperty(props, "flags", SDL_WINDOW_VULKAN);\n', "")
     f.sub("    if (!SDL_Init(SDL_INIT_VIDEO)) {", '    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11"); // the pictures go there (video_core/renderer_native/bcps_screen.h)\n'
           "    if (!SDL_Init(SDL_INIT_VIDEO)) {")
+    # The motion sensor of the real pad, beside Steam's own pad without one.
+    f.sub("    SDL_InitSubSystem(SDL_INIT_GAMEPAD);\n", """    SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    static Input::GameControllers* pads = &controllers;
+    MotionStart([](const float gyro[3], const float accel[3], uint64_t) {
+        (*pads)[0]->UpdateAcceleration(accel);
+        (*pads)[0]->UpdateGyro(gyro);
+    });
+""")
+    f.sub('#include "input/controller.h"\n', '#include "input/bcps_motion.h"\n#include "input/controller.h"\n')
+with File(SRC / "input/controller.cpp") as f:
+    f.sub("                if (EmulatorSettings.IsMotionControlsEnabled()) {\n", """                if (i == 0) {
+                    MotionWanted(!SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO));
+                }
+                if (EmulatorSettings.IsMotionControlsEnabled()) {
+""")
+    f.sub('#include "input/controller.h"\n', '#include "input/bcps_motion.h"\n#include "input/controller.h"\n')
 with File(SRC / "imgui/big_picture/imgui_impl_sdl3_big_picture.cpp") as f:
     f.re(r"// Vulkan support \(the Vulkan renderer.*?\n\}\n\n", "")
     f.sub("    platform_io.Platform_CreateVkSurface = ImGui_ImplSDL3_CreateVkSurface;\n", "")
@@ -150,6 +168,7 @@ with File(ROOT / "CMakeLists.txt") as f:
           "".join(f"               src/video_core/renderer_native/{n}\n" for n in
                   "bcps_gpu.c bcps_gpu.h ffx_framegen.h fg.c fg.h hv.c hv.h hx.c hx.h pe_host.c pe_host.h bcps_hook.cpp bcps_screen.c meta.h presenter.cpp presenter.h programs.cpp programs.h rasterizer.cpp rasterizer.h shader_info.cpp".split())
           + "               src/video_core/renderdoc.cpp\n")
+    f.sub("set(INPUT src/input/controller.cpp\n", "set(INPUT src/input/bcps_motion.c\n          src/input/bcps_motion.h\n          src/input/controller.cpp\n")
     f.sub("imgui/renderer/imgui_impl_vulkan.", "imgui/renderer/imgui_impl_soft.", 2)
     f.sub(" GPUOpen::VulkanMemoryAllocator", "")
     # SDL (the window, sound and pads) could load Vulkan by itself, too.

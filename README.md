@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.16.0-3b82f6" alt="Download 1.16.0"></a>
+  <a href="https://github.com/BendRicks/BCCS/releases/latest"><img src="https://img.shields.io/badge/download-1.17.0-3b82f6" alt="Download 1.17.0"></a>
   <img src="https://img.shields.io/badge/SteamOS-Decky%20plugin-1a9fff?logo=steamdeck&logoColor=white" alt="SteamOS, Decky plugin">
   <img src="https://img.shields.io/badge/GPU-gfx1013-ed1c24?logo=amd&logoColor=white" alt="GPU gfx1013">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-7c3aed" alt="License: GPL-2.0"></a>
@@ -68,7 +68,7 @@ On PS5, The Last of Us Part II Remastered runs at 60 fps through its first level
 
 You need a BC-250 with SteamOS and [Decky Loader](https://decky.xyz).
 
-1. Download `BCCS-1.16.0.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
+1. Download `BCCS-1.17.0.zip` from [Releases](https://github.com/BendRicks/BCCS/releases/latest)
 2. Decky settings > General > turn on **Developer mode**
 3. Decky settings > Developer > **Install Plugin from ZIP File**
 4. Open BCCS and wait a minute while it unpacks. Press **Install HelixSR** if you want FSR 4 and frame generation
@@ -121,7 +121,7 @@ It adds a little input lag, needs HelixSR installed, and expects a 60 Hz screen.
 - Shaders are translated the first time they appear, so the first minutes of a new game stutter. The result is cached
 - Horizon Zero Dawn drops to 40-50 fps where thousands of objects are in view. The CPU is the limit there
 - PS5 games: no HDR, HelixSR or frame generation yet
-- The console's motion sensor can't be reached through Steam Input. DualShock 4 and DualSense are untested
+- Motion controls are new and tested without a real gamepad so far; [which ones have them](docs/settings.md#motion-sensor). DualShock 4 and DualSense are untested
 - Developed and tested on a single board. Back up saves you care about
 
 ## Documentation

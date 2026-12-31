@@ -4,7 +4,7 @@
 #   fps=own|30|35|...|60     own: the game's own rate; above it the limit it asks the system for is lifted
 #   upscale=off|on|helix     on: FSR 1, helix: HelixSR; out=auto|2160|1800|1440: how many rows they make
 #   lang=steam|english|russian|...    the console's language: Steam's own, or one by Steam's name for it
-#   hdr=off|keep, steam=lean|full (lean: Steam's memory is squeezed while the game runs, steam_lean.py)
+#   hdr=off|keep, steam=lean|full (lean: Steam is kept small while the game runs, steam_lean.py)
 # The player's own changes to a game lie beside it, in "<game folder>-mods": files are laid over the game's, a patch file in
 # shadPS4's format (*.xml, its patches with isEnabled="true") is handed over.
 # BCPS draws every game itself, straight on the GPU, and shows the frames itself too: no Vulkan anywhere. shadPS4 brings
@@ -12,6 +12,10 @@
 # Saves are the normal shadPS4's (~/.local/share/shadPS4/home); a copy goes to ~/.local/share/BCCS/ps4-saves first.
 # Log: ~/.local/share/BCCS/logs/<title id>.log, the start before it .log.1
 set -u
+# Steam has its overlay loaded into every program (LD_PRELOAD), and each one, a sleep too, then leaves 0.4 MB of shared memory
+# behind until the game ends: 250 MB in the first 100 seconds. Only the game gets it.
+export BCCS_PRELOAD=${BCCS_PRELOAD-${LD_PRELOAD:-}}
+unset LD_PRELOAD
 HERE=$(cd "$(dirname "$0")" && pwd)
 GAME=${1:?game folder}; GAME=${GAME%/}
 SHARE=${XDG_DATA_HOME:-$HOME/.local/share}/BCCS
@@ -103,16 +107,24 @@ if [ -z "${BCPS_CLOCK:-}" ]; then
 	BCPS_CLOCK="$(aim Min) $(aim Max)"
 	if [[ $BCPS_CLOCK =~ ^0\.[0-9]+\ [01](\.[0-9]+)?$ ]]; then export BCPS_CLOCK; else unset BCPS_CLOCK; fi
 fi
+# The layer asks gamescope to put every frame together itself (../../proto/screen/bcps_screen.c). That is taken back here, when its window is gone.
+composed() { DISPLAY=${BCCS_ROOT_DISPLAY:-:0} xprop -root GAMESCOPE_COMPOSITE_FORCE 2>/dev/null | sed -n 's/.*= \([0-9]*\)$/\1/p'; }
+COMPOSED=$(composed)
+composed_back() {
+	[ "$(composed)" = "$COMPOSED" ] || DISPLAY=${BCCS_ROOT_DISPLAY:-:0} xprop -root -f GAMESCOPE_COMPOSITE_FORCE 32c -set GAMESCOPE_COMPOSITE_FORCE "${COMPOSED:-0}" 2>/dev/null
+}
+lean() { python3 "$HERE/steam_lean.py" "$@" 9>&-; }
+LEAN=
+[ "$(value STEAM)" = lean ] && [ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" = active ] && LEAN=1
 # shellcheck disable=SC2086
-trap 'screen 0; [ -z "${BCPS_CLOCK:-}" ] || [ "$BCPS_CLOCK" = 0 ] || governor call SetLoadTarget dd $BCPS_CLOCK' EXIT
+trap 'composed_back; [ -z "$LEAN" ] || lean --restore; screen 0; [ -z "${BCPS_CLOCK:-}" ] || [ "$BCPS_CLOCK" = 0 ] || governor call SetLoadTarget dd $BCPS_CLOCK' EXIT
 screen 1
-"$HERE/lib/ld-linux-x86-64.so.2" --library-path "$HERE/lib:/usr/lib:/usr/lib64:$HERE/lib-fallback" "$HERE/bin/shadps4" \
+[ -z "$LEAN" ] || lean --before "$LOG" &
+LD_PRELOAD=$BCCS_PRELOAD "$HERE/lib/ld-linux-x86-64.so.2" --library-path "$HERE/lib:/usr/lib:/usr/lib64:$HERE/lib-fallback" "$HERE/bin/shadps4" \
 	"${ARGS[@]}" "$GAME/eboot.bin" 9>&- > >(keep) 2>&1 &
 PID=$!
 trap 'kill -TERM $PID 2>/dev/null' TERM INT HUP
-if [ "$(value STEAM)" = lean ] && [ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" = active ]; then
-	python3 "$HERE/steam_lean.py" $PID "$LOG" 9>&- &
-fi
+[ -z "$LEAN" ] || lean $PID "$LOG" &
 wait $PID; CODE=$?
 kill -0 $PID 2>/dev/null && { wait $PID; CODE=$?; } # a signal ends the first wait
 echo "== exit=$CODE $(date)" >> "$LOG"
