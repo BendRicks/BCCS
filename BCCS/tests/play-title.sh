@@ -38,9 +38,11 @@ while [ $((SECONDS - T0)) -lt "$SECS" ]; do
 	sleep 3
 done > "$T/watch.log" 2>&1
 echo "$WHY after $((SECONDS - T0)) s"
-pkill -TERM -x "shadPS4:Main"
-for _ in $(seq 20); do pgrep -x "shadPS4:Main" >/dev/null || break; sleep 0.5; done
-pkill -KILL -x "shadPS4:Main"; wait $RUN; echo "exit $?"
+# this one only: the owner may have started a game of their own in the meantime
+M="$RT/bin/[s]hadps4 "
+pkill -TERM -f "$M"
+for _ in $(seq 20); do pgrep -f "$M" >/dev/null || break; sleep 0.5; done
+pkill -KILL -f "$M"; wait $RUN; echo "exit $?"
 LOG=$T/share/BCCS/logs/$ID.log
 echo "log: $LOG, $(stat -c %s "$LOG") bytes"; tail -3 "$T/watch.log"
 grep -a -iE "critical|error|assert|unreachable|not found|fail" "$LOG" | sed -E 's/^\[[^]]*[0-9:.]+\] ?//' | sort | uniq -c | sort -rn | cut -c1-220 | head -20

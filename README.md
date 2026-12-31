@@ -121,7 +121,7 @@ It adds a little input lag, needs HelixSR installed, and expects a 60 Hz screen.
 
 - Shaders are translated the first time they appear, so the first minutes of a new game stutter. The result is cached
 - Horizon Zero Dawn drops to 40-50 fps where thousands of objects are in view. The CPU is the limit there
-- Until Dawn can close by itself when you choose New Story after resuming a saved one. It does not happen every time. We are working on it. Until then, choosing New Story right after starting the game may help
+- Until Dawn 1.00 can close by itself while a scene loads, for example at New Story. It is rare and comes from the game: two of its threads sometimes change the same list at once. Start the game again if it happens
 - PS5 games: no HDR, HelixSR or frame generation yet
 - Motion controls are checked with one gamepad so far, the 8BitDo Ultimate 2 Wireless in D-input mode; [more about them](docs/settings.md#motion-sensor). DualShock 4 and DualSense are untested
 - Developed and tested on a single board. Back up saves you care about
