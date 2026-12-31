@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0-7c3aed" alt="License: GPL-2.0"></a>
 </p>
 
-<p align="center"><img src="docs/screenshots/god-of-war.jpg" width="100%" alt="God of War on a BC-250, 4K with HelixSR"></p>
+<p align="center"><img src="docs/screenshots/god-of-war.jpg" width="100%" alt="God of War on a BC-250 with HelixSR"></p>
 
 BCCS is a [Decky](https://decky.xyz) plugin for SteamOS. Put a game into `~/Games/PS4` or `~/Games/PS5` and it shows up in the Steam library with its cover, ready to start with a gamepad.
 
@@ -22,7 +22,7 @@ PS4 games run on **BCPS**, our own renderer. It translates the console's shaders
 
 ## Features
 
-- **4K at 60 fps.** Six of the seven PS4 games we tested hold it. The seventh, Horizon Zero Dawn, holds it most of the time
+- **60 fps on a 4K screen.** Six of the seven PS4 games we tested hold it. The seventh, Horizon Zero Dawn, holds it most of the time
 - **Upscaling:** FSR 1 is built in, and [HelixSR](https://github.com/lonewolf0622/HelixSR) (FSR 4) installs with one button
 - **Frame generation** for PS4 games: a quarter, a third or half of the frames are generated, up to 60 fps
 - **Frame rate unlock:** games capped at 30 fps can run at up to 60, or at a lower limit for a quieter console
@@ -45,9 +45,9 @@ PS4 games run on **BCPS**, our own renderer. It translates the console's shaders
   </tr>
 </table>
 
-<p align="center"><sub>Screenshots taken on the BC-250 with the installed plugin. The large one is God of War.</sub></p>
+<p align="center"><sub>Screenshots taken on a BC-250. The large one at the top is God of War.</sub></p>
 
-| Game | 4K with HelixSR | Late frames | Tested |
+| Game | 4K screen, HelixSR | Late frames | Tested |
 |---|---|---|---|
 | The Last of Us Remastered | 60 fps | up to 0.2 % | over an hour |
 | God of War | 60 fps, unlocked from 30 | up to 0.9 % | 1 hour |
@@ -94,16 +94,17 @@ Every game starts out the way it was made: its own frame rate, no upscaler, no g
 
 ## Upscaling and frame generation
 
-A PS4 game draws 1080p. BCCS can bring that to 4K in two ways:
+A PS4 game draws 1080p. BCCS can enlarge that for a 4K screen in two ways:
 
 | | FSR 1 | HelixSR (FSR 4) |
 |---|---|---|
 | Picture | sharper than plain scaling | clearly more detail, stable edges |
 | GPU time per frame | about 1 ms | 3-4 ms |
+| Output height | the screen's | 1800 lines by default, up to 2160 |
 | Works in | every game | games with a 3D camera |
 | Comes from | built in | downloaded from its author by a button |
 
-HelixSR expects a game that was written for it, and a PS4 game knows nothing about upscalers. BCCS fills that gap: it finds the scene, its depth and the camera in the running game, shifts the picture by fractions of a pixel, works out the motion and hands all of it to HelixSR. HelixSR itself is used exactly as its author released it.
+HelixSR expects a game that was written for it, and a PS4 game knows nothing about upscalers. BCCS fills that gap: it finds the scene, its depth and the camera in the running game, shifts the picture by fractions of a pixel, works out the motion and hands all of it to HelixSR. HelixSR itself is used exactly as its author released it. By default it makes 1800 lines, fewer when the GPU runs short of time, and a plain resize does the rest. You can set 2160 per game.
 
 Frame generation uses AMD's FSR 3.1 library that ships in the HelixSR package. We added a pass that keeps subtitles and the HUD intact.
 
