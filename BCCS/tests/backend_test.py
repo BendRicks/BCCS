@@ -236,6 +236,13 @@ async def test():
     plain = await p.get_pad("CUSA03173")
     ok("the pad: Steam's own layout when nobody chose one", plain["from"] == "steam" and plain["buttons"]["Cross"] == ["A"] and plain["buttons"]["Touch pad"] == ["View"])
     ok("no pad's list for a game that is not there", await p.get_pad("CUSA99999") == {})
+    put(f"{pads}/controller_generic_gamepad_joystick.vdf", layout("controller_generic").replace(b'"button_menu"', b'"button_escape"'))
+    both = (await p.get_state())["pad_layout"]
+    alone = open(f"{pads}/controller_generic_no_view_bccs_ps4.vdf").read()
+    ok(f"a pad without a View: Options held is the touch pad's press: {both}", "controller_generic_no_view" in both and "Long_Press" in alone and "mode_shift" not in alone
+       and main.pad_layout.buttons(main.pad_layout.get(main.pad_layout.parse(alone), "controller_mappings"))["Touch pad"] == ["Menu, held"])
+    for f in ("gamepad_joystick", "bccs_ps4", "no_view_bccs_ps4"):
+        os.remove(f"{pads}/controller_generic_{f}.vdf")
     kinds = (await p.get_state())["pad_layout"]
     ok(f"our layout for the pads that Steam has a readable one for: {kinds}", kinds == ["controller_ps4", "controller_xboxone"])
     sony, xbox = (open(f"{pads}/controller_{n}_bccs_ps4.vdf").read() for n in ("ps4", "xboxone"))
@@ -259,6 +266,9 @@ async def test():
     put(f"{configs}/{name.lower()}/controller_xboxone.vdf", layout("controller_xboxone", "B"))
     r = await p.get_pad("CUSA03173")
     ok(f"the pad: the player's own, changed: {r}", r["from"] == "own" and r["buttons"]["Circle"] == ["A"] and "Cross" not in r["buttons"])
+    put(f"{configs}/{name.lower()}/controller_xboxone.vdf", layout("controller_switch_pro"))
+    names = [(await p.get_pad("CUSA03173", k))["buttons"]["Cross"] for k in (38, 50)]
+    ok(f"the Switch Pro's layout on an 8BitDo pad: its own letters: {names}", names == [["B"], ["A"]])
     main.pad_layout.remove(main.STEAM_DIR)
     ok("taken away with the plugin: Steam's files as they were", not [f for f in os.listdir(pads) if "bccs" in f] and len(os.listdir(pads)) == 4)
     if len(sys.argv) > 2:

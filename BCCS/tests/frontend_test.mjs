@@ -58,7 +58,7 @@ const pagePatches = new Map();
 
 // Decky.
 const params = {};
-globalThis.DFL = new Proxy({ useParams: () => params, GamepadButton: {}, staticClasses: { Title: "t" }, findModuleByExport: (f) => (f(menus) ? menus : undefined), beforePatch: patchOf(true), afterPatch: patchOf(false), fakeRenderComponent: (c) => c({}), findInReactTree: inTree, Navigation: { Navigate() {}, CloseSideMenus() {} }, NavEntryPositionPreferences: {} }, { get: (o, k) => (k in o ? o[k] : k) });
+globalThis.DFL = new Proxy({ useParams: () => params, GamepadButton: {}, staticClasses: { Title: "t" }, findVar: (f) => [undefined, 1, manager, notices].find(f), findModuleByExport: (f) => (f(menus) ? menus : undefined), beforePatch: patchOf(true), afterPatch: patchOf(false), fakeRenderComponent: (c) => c({}), findInReactTree: inTree, Navigation: { Navigate() {}, CloseSideMenus() {} }, NavEntryPositionPreferences: {} }, { get: (o, k) => (k in o ? o[k] : k) });
 const routes = {}, toasts = [], picked = [];
 const calls = [];
 let state, game, helix, driver;
@@ -91,11 +91,16 @@ window.SteamClient = { Settings: { GetCurrentLanguage: async () => "russian" }, 
     AddShortcut: async (display_name, exe) => { shortcuts.set(++next, { appid: next, app_type: 1073741824, display_name, exe, art: [] }); return next; },
     SetShortcutName: set("display_name"), SetShortcutExe: set("exe"), SetShortcutStartDir: set("dir"), SetShortcutLaunchOptions: set("options"), SetShortcutIcon: set("icon"),
     SetCustomArtworkForApp: async (id, data, type, kind) => { shortcuts.get(id).art.push(kind); }, RemoveShortcut: (id) => shortcuts.delete(id) } };
+// Steam's notices before a start, as its own class has them: shown once, whatever the game.
+class Notices { seen = new Set(); BHasUserSeenInterstitial(n, appid) { return this.seen.has(n); } MarkInterstitialSeen(n, appid) { this.seen.add(n); } }
+const notices = new Notices();
+window.ControllerStore = { GetController: () => (pads.type ? { eControllerType: pads.type } : undefined) };
 // Steam's pads: the layout chosen for a game, or Steam's own for the pad in hand.
-const pads = { kind: "", chosen: new Map(), known: true, asked: 0, changed: null };
-const steamsOwn = () => `template://${pads.kind}_gamepad_joystick.vdf`;
-window.SteamClient.Input = { RegisterForActiveControllerChanges: (f) => { pads.changed = f; return { unregister() { pads.changed = null; } }; },
-    GetConfigForAppAndController: async (id) => (pads.kind ? { URL: pads.chosen.get(id) ?? steamsOwn(), bConfigurationEnabled: true } : { unControllerIndex: 0, bConfigurationEnabled: false }),
+const pads = { gyro: [], type: undefined, kind: "", chosen: new Map(), known: true, asked: 0, changed: null };
+const steamsOwn = () => pads.type ? "default://the game" : `template://${pads.kind}_gamepad_joystick.vdf`;
+window.SteamClient.Input = { RequestGyroActive: async (pad, on) => { pads.gyro.push([pad, on]); }, RegisterForActiveControllerChanges: (f) => { pads.changed = f; return { unregister() { pads.changed = null; } }; },
+    GetConfigForAppAndController: async (id) => (pads.kind ? { URL: pads.chosen.get(id) ?? steamsOwn(), nControllerType: pads.type, bConfigurationEnabled: true } : { unControllerIndex: 0, bConfigurationEnabled: false }),
+    GetControllerMappingString: async () => pads.map,
     SetSelectedConfigForApp: async (id, pad, url) => { pads.asked++; if (pads.known) pads.chosen.set(id, url); }, ClearSelectedConfigForApp: async (id) => pads.chosen.delete(id) };
 window.appStore = { get allApps() { return [...shortcuts.values()]; }, GetAppOverviewByAppID: (id) => shortcuts.get(id) ?? null, GetCustomHeroImageURLs: () => ["/hero.png"] };
 
@@ -118,7 +123,7 @@ state = { ...real.state, ...state, games: [five, blood] };
 // Timers of the plugin itself are run by hand.
 let auto; const realTimeout = globalThis.setTimeout;
 globalThis.setTimeout = (f, ms, ...a) => { if (ms === 15000) { auto = f; return 0; } return realTimeout(f, ms === 500 ? 0 : ms, ...a); };
-globalThis.setInterval = () => 0;
+let motionBeat; globalThis.setInterval = (f, ms) => { if (ms === 3000) motionBeat = f; return 0; };
 console.error = ((real) => (...a) => { real(...a); process.exitCode = 1; })(console.error);
 
 const at2 = `${mkdtempSync(`${tmpdir()}/bccs-`)}/index.mjs`;
@@ -316,8 +321,8 @@ class Overview { constructor(o) { Object.assign(this, o); } BHasStoreCategory(c)
 const ps4Id = state.games.find((g) => g.platform === "PS4").appid, ps5Id = state.games.find((g) => g.platform === "PS5").appid;
 for (const [id, s] of shortcuts) shortcuts.set(id, new Overview(s));
 await sync();
-const sign = (id) => [28, 56, 1].map((c) => shortcuts.get(id).BHasStoreCategory(c)).join();
-same("the sign is on PS4 games only", [sign(ps4Id), sign(ps5Id), sign(7)], ["true,true,false", "true,false,false", "true,false,false"]);
+const sign = (id) => [28, 56, 58, 1].map((c) => shortcuts.get(id).BHasStoreCategory(c)).join();
+same("the signs: DualShock on PS4 games, DualSense on PS5 games", [sign(ps4Id), sign(ps5Id), sign(7)], ["true,true,false,false", "true,false,true,false", "true,false,false,false"]);
 const plug = async (kind) => { pads.kind = kind; pads.changed({ nActiveController: 0 }); await new Promise((r) => realTimeout(r, 20)); };
 await plug("controller_xboxone");
 const OURS = "template://controller_xboxone_bccs_ps4.vdf";
@@ -331,6 +336,24 @@ storage.delete("bccs-pad-layouts"); pads.kind = ""; pads.chosen.set(ps4Id, "auto
 same("the player's own layout stays", pads.chosen.get(ps4Id), "autosave://mine");
 storage.delete("bccs-pad-layouts"); pads.chosen.clear(); pads.known = false; pads.asked = 0; await sync(); await sync();
 same("Steam does not take it: asked once for each, and its own stays", [pads.asked, pads.chosen.size], [2, 0]);
+storage.delete("bccs-pad-layouts"); pads.known = true; pads.type = 50; state.pad_layout = ["controller_switch_pro"]; await sync(); await plug("8bitdo");
+same("a real pad's untouched layout is default://: ours by the pad's number", [...new Set(pads.chosen.values())], ["template://controller_switch_pro_bccs_ps4.vdf"]);
+pads.chosen.clear(); await plug("8bitdo"); same("and once only", pads.chosen.size, 0);
+state.pad_layout = ["controller_generic", "controller_generic_no_view"]; pads.type = 30;
+for (const [map, kind] of [["", "generic"], ["03,Pad,a:b0,back:b6,start:b7,", "generic"], ["03,Pad,a:b0,start:b7,", "generic_no_view"], [undefined, "generic"]]) {
+    storage.delete("bccs-pad-layouts"); pads.chosen.clear(); pads.map = map; await sync(); await plug("generic");
+    same(`a pad described by its owner, ${map}`, [...new Set(pads.chosen.values())], [`template://controller_${kind}_bccs_ps4.vdf`]);
+}
+notices.MarkInterstitialSeen(7, 7); const seen = (n, id) => notices.BHasUserSeenInterstitial(n, id);
+same("Steam's notice about a translated pad: once per game of ours, the rest as Steam has it", [seen(7, ps4Id), seen(7, ps5Id), seen(7, 7), seen(1, ps4Id)], [false, false, true, false]);
+notices.MarkInterstitialSeen(7, ps4Id); same("seen for one game", [seen(7, ps4Id), seen(7, ps5Id)], [true, false]);
+pads.type = 50; same("another kind of pad: again", seen(7, ps4Id), false);
+pads.type = 34; same("a DualShock: Steam's own rule", seen(7, ps4Id), true); pads.type = 50; pads.chosen.clear();
+window.SteamUIStore = { RunningApps: [] }; motionBeat(); same("no game: the sensor is left alone", pads.gyro, []);
+window.SteamUIStore.RunningApps = [{ appid: 7 }]; motionBeat(); same("another game: left alone too", pads.gyro, []);
+window.SteamUIStore.RunningApps = [{ appid: ps4Id }]; motionBeat(); motionBeat(); window.SteamUIStore.RunningApps = []; motionBeat(); motionBeat();
+same("a game of ours: Steam is asked for the motion sensor, and to stop once it is over", pads.gyro, [[0, true], [0, true], [0, false]]);
+storage.delete("bccs-pad-layouts"); pads.type = 77; await plug("unknown"); same("an unknown number: Steam's", pads.chosen.size, 0); pads.type = undefined;
 game = { ...blood, ...realGame("PS4"), ...real.ps4, addons_known: true };
 tree = await open(steamTabs(ps4Id).tabs.at(-1).content);
 const PAD = "Made for a DualShock 4, any gamepad works";
@@ -339,6 +362,7 @@ ok("the page lists the buttons", row(tree, PAD).props.description.startsWith("Cr
 const drawn = [GameMenu.prototype.render, Manager.prototype.CreateContextMenuInstance];
 plugin.onDismount();
 ok("it leaves nothing behind", Object.keys(routes).length === 0 && pagePatches.size === 0 && GameMenu.prototype.render !== drawn[0] && Manager.prototype.CreateContextMenuInstance !== drawn[1]);
-same("and so are the games' signs", [sign(ps4Id), pads.changed], ["true,false,false", null]);
+same("and so are the games' signs", [sign(ps4Id), pads.changed], ["true,false,false,false", null]);
+pads.type = 50; same("and Steam's notices", [notices.BHasUserSeenInterstitial(7, ps5Id), Object.keys(notices)], [true, ["seen"]]);
 same("the menu is Steam's own again", openMenu(state.games[0].appid), []);
 console.log(`interface: ${checks} checks passed`);

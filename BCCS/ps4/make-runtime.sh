@@ -15,6 +15,9 @@ put() { strip --strip-unneeded -o "$2" "$1"; chmod 755 "$2"; }
 put "$P/src/shadPS4/build-capture/shadps4" "$OUT/bin/shadps4"
 put "$P/shc/build/bcps_aco_server" "$OUT/bin/bcps_aco_server.bin"
 put "$P/src/mesa/build-rel/src/amd/ps4proto/ps4_dsurf" "$OUT/bin/ps4_dsurf.bin"
+# The pad's motion sensor out of Steam's library: started by the system's own loader, as that library needs the system's.
+gcc -O2 -o "$OUT/bin/bccs-motion" "$P/motion/steam_motion.c" -ldl && strip "$OUT/bin/bccs-motion"
+[ "$(objdump -T "$OUT/bin/bccs-motion" | grep -oE 'GLIBC_[0-9.]+' | cat - <(echo GLIBC_2.38) | sort -V | tail -1)" = GLIBC_2.38 ] || { echo "bccs-motion needs a newer glibc than SteamOS has"; exit 1; }
 put "$P/shc/build/libbcps_shadow.so" "$OUT/lib/libbcps_shadow.so"
 put "$P/src/mesa/build-pgo/src/amd/ps4proto/libps4aco.so" "$OUT/lib/libps4aco.so"
 # For PS5 games: runs in Kyty with the system's own glibc (needs 2.38), the plugin puts it beside HelixSR.
@@ -38,7 +41,7 @@ for t in bcps_aco_server ps4_dsurf; do
     chmod 755 "$OUT/bin/$t"
 done
 
-cp "$HERE/run-ps4.sh" "$HERE/bccs_ps4game.py" "$HERE/../steam/steam_lean.py" "$P/capture/fast.env" "$OUT/"; chmod 755 "$OUT/run-ps4.sh"
+cp "$HERE/run-ps4.sh" "$HERE/bccs_ps4game.py" "$HERE/../steam/steam_lean.py" "$HERE/../steam/after_game.sh" "$P/capture/fast.env" "$OUT/"; chmod 755 "$OUT/run-ps4.sh" "$OUT/after_game.sh"
 cp "$P/src/shadPS4/LICENSE" "$OUT/licenses/shadPS4-GPL-2.0.txt"
 for p in glibc gcc-libs libstdc++ libgcc fmt spirv-tools; do
     [ -d "/usr/share/licenses/$p" ] && cp -rL "/usr/share/licenses/$p" "$OUT/licenses/$p"

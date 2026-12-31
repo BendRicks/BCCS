@@ -11,7 +11,9 @@ CONSOLE = {"a": "Cross", "b": "Circle", "x": "Square", "y": "Triangle", "shoulde
 FINGER = "Finger on the touch pad"
 MOUSE = {"left": FINGER, "right": CONSOLE["select"]}
 HOLD = 200  # ms: shorter is a press of the touch pad, longer a finger on it
+HOLD_OPTIONS = 400  # ms
 OURS = "_bccs_ps4.vdf"
+WITHOUT_VIEW = "controller_generic_no_view"  # for a pad without a second button in the middle: Options does for both
 BASE = "_gamepad_joystick.vdf"  # Steam's own layout "Gamepad", which a shortcut gets when nobody has chosen one
 XBOX = {"button_a": "A", "button_b": "B", "button_x": "X", "button_y": "Y", "left_bumper": "LB", "right_bumper": "RB", "button_menu": "View",
         "button_escape": "Menu", "left_trigger": "LT", "right_trigger": "RT", "joystick": "Left stick pressed", "right_joystick": "Right stick pressed",
@@ -22,6 +24,7 @@ SONY = {**XBOX, "button_a": "Cross", "button_b": "Circle", "button_x": "Square",
         "button_menu": "Share or Create", "button_escape": "Options", "left_trigger": "L2", "right_trigger": "R2", "joystick": "L3", "right_joystick": "R3"}
 SWITCH = {**XBOX, "button_a": "B", "button_b": "A", "button_x": "Y", "button_y": "X", "left_bumper": "L", "right_bumper": "R", "button_menu": "Minus",
           "button_escape": "Plus", "left_trigger": "ZL", "right_trigger": "ZR"}
+LETTERED = (49, 50)  # HORI's and 8BitDo's: they take the Switch Pro's layout but carry the Xbox letters
 TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])|//[^\n]*')
 
 
@@ -78,9 +81,9 @@ def _bindings(node):
                 yield way, v
 
 
-def buttons(root):
+def buttons(root, names=None):
     """{the console's button: [the pad's own parts that press it]} of a layout."""
-    names = NAMES(str(get(root, "controller_type", "")))
+    names = names or NAMES(str(get(root, "controller_type", "")))
     sources, out = _sources(root), {}
     for k, group in root:
         if k.lower() != "group" or get(group, "id") not in sources:
@@ -120,9 +123,9 @@ def _press(binding, name, more=(), **settings):
     return [("bindings", [("binding", f"{binding}, {name}, , "), *(("binding", b) for b in more)])] + ([("settings", [*settings.items()])] if settings else [])
 
 
-def ours(base):
+def ours(base, view=True):
     """Our layout out of Steam's own one for the same kind of pad: every button carries the console's name, and there is a finger for the touch
-    pad. A pad that has one uses it; on others View held makes the right stick the finger. The rest, sticks and back paddles, is as Steam has it."""
+    pad. A pad that has one uses it; on others View held makes the right stick the finger; without a View (VIEW false) Options held is the press. The rest, sticks and back paddles, is as Steam has it."""
     tree = parse(base)
     root = get(tree, "controller_mappings")
     sources = _sources(root)
@@ -141,14 +144,19 @@ def ours(base):
             out.append((k, v))
         return out
 
-    def view(node):
-        """View: a tap is the press, held the right stick is a finger that is down."""
+    def middle(node):
+        """View: a tap is the press, held the right stick is a finger that is down. Without a View: Options held is the press."""
         ways = [("Full_Press", _press("xinput_button select", CONSOLE["select"])),
                 ("Long_Press", _press("mouse_button LEFT", FINGER, [f"mode_shift right_joystick {finger}"], long_press_time=str(HOLD)))]
-        return [(k, [(a, ways if a.lower() == "activators" else b) for a, b in v] if k.lower() == "button_menu" else v) for k, v in node]
+        if not view:
+            ways = [("Full_Press", _press("xinput_button start", CONSOLE["start"])),
+                    ("Long_Press", _press("xinput_button select", CONSOLE["select"], long_press_time=str(HOLD_OPTIONS)))]
+        return [(k, [(a, ways if a.lower() == "activators" else b) for a, b in v] if k.lower() == ("button_menu" if view else "button_escape") else v) for k, v in node]
 
     def used(node):
         """What stands for which part of the pad: the touch pad as a whole in place of its halves, or the stick's other use."""
+        if not view:
+            return node
         if not sony:
             return node + [(finger, "right_joystick active modeshift")]
         return [(g, re.sub(r"\bactive\b", "inactive", v) if v.split()[0] in ("left_trackpad", "right_trackpad") else v) for g, v in node] + [(finger, "center_trackpad active")]
@@ -160,7 +168,7 @@ def ours(base):
         if k.lower() == "group":
             v = named(v)
             if not sony and sources.get(get(v, "id")) == "switch":
-                v = [(a, view(b) if a.lower() == "inputs" else b) for a, b in v]
+                v = [(a, middle(b) if a.lower() == "inputs" else b) for a, b in v]
             last = len(new) + 1
         elif k.lower() == "preset":
             v = [(a, used(b) if a.lower() == "group_source_bindings" else b) for a, b in v]
@@ -169,10 +177,13 @@ def ours(base):
         elif k.lower() == "description":
             v = "The buttons by the names they have on the console. " + (
                 "The touch pad is the console's: a finger on it, and its press" if sony else
+                "Hold Options to press the touch pad. For a finger on it: left mouse button, a stick or trackpad as a mouse moves it" if not view else
                 "Tap View to press the touch pad; hold View and move the right stick to swipe on it. For another button: right mouse button is the press, left mouse button the finger, a stick or trackpad as a mouse moves it")
         elif k.lower() in ("localization", "game"):
             continue
         new.append((k, v))
+    if not view:
+        return text([("controller_mappings", new)])
     new.insert(last, ("group", [("id", finger)] + (
         [("mode", "absolute_mouse"), ("inputs", [("click", [("activators", [("Full_Press", _press("xinput_button select", CONSOLE["select"]))])]),
                                                  ("touch", [("activators", [("Full_Press", _press("mouse_button LEFT", FINGER))])])])] if sony else
@@ -194,21 +205,22 @@ def install(steam, write=_write):
         kind = os.path.basename(path)[:-len(BASE)]
         if not re.fullmatch(r"controller_(generic|xbox\w+|ps[345]|switch_pro|neptune|triton)", kind):
             continue
-        try:
-            with open(path, encoding="utf-8-sig") as f:
-                new = ours(f.read())
-            to = os.path.join(folder, kind + OURS)
+        for kind, view in [(kind, True)] + [(WITHOUT_VIEW, False)] * (kind == "controller_generic"):
             try:
-                with open(to, encoding="utf-8") as f:
-                    if f.read() == new:
-                        kinds.append(kind)
-                        continue
-            except OSError:
-                pass
-            write(to, new)
-            kinds.append(kind)
-        except (OSError, ValueError, TypeError):
-            continue  # another format: this kind goes without
+                with open(path, encoding="utf-8-sig") as f:
+                    new = ours(f.read(), view)
+                to = os.path.join(folder, kind + OURS)
+                try:
+                    with open(to, encoding="utf-8") as f:
+                        if f.read() == new:
+                            kinds.append(kind)
+                            continue
+                except OSError:
+                    pass
+                write(to, new)
+                kinds.append(kind)
+            except (OSError, ValueError, TypeError):
+                continue  # another format: this kind goes without
     return kinds
 
 
@@ -232,8 +244,8 @@ def chosen(steam, name):
     return [x for _, x in sorted(out, key=lambda x: -x[0])]
 
 
-def in_use(steam, name):
-    """The layout in use for the shortcut NAME, as far as Steam's files tell: {from, buttons}. The plain one when nothing was chosen or it
+def in_use(steam, name, kind=0):
+    """KIND: Steam's number of the pad. The layout in use for the shortcut NAME, as far as Steam's files tell: {from, buttons}. The plain one when nothing was chosen or it
     cannot be read."""
     templates = os.path.join(steam, "controller_base", "templates")
     for how, what, pad, folder in chosen(steam, name):
@@ -250,7 +262,7 @@ def in_use(steam, name):
         for path in files:
             try:
                 with open(path, encoding="utf-8-sig") as f:
-                    got = buttons(get(parse(f.read()), "controller_mappings"))
+                    got = buttons(get(parse(f.read()), "controller_mappings"), XBOX if kind in LETTERED else None)
                 if got:
                     whose = "ours" if what.endswith(OURS) else "steam" if what.endswith(BASE) else "own"
                     if whose != "own":  # the back paddles repeat other buttons there: news only in the player's own layout

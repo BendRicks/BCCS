@@ -49,6 +49,9 @@ echo "needs: $NEED"; objdump -p "$E" | awk '/NEEDED/ {print $2}' | xargs
 install -m755 "$E" "$WORK/package/kyty_emulator"; strip "$WORK/package/kyty_emulator"
 install -m755 "$WORK/src/tools/kytyps5-native/kytyps5-run.sh" "$WORK/package/"
 install -m644 "$HERE/../steam/steam_lean.py" "$WORK/package/"
+install -m755 "$HERE/../steam/after_game.sh" "$WORK/package/"
+gcc -O2 -s -o "$WORK/package/bccs-motion" "$WORK/src/src/graphics/presentation/motion/steam_motion.c" -ldl
+[ "$(objdump -T "$WORK/package/bccs-motion" | grep -oE 'GLIBC_[0-9.]+' | cat - <(echo GLIBC_2.38) | sort -V | tail -1)" = GLIBC_2.38 ] || { echo "bccs-motion needs a newer glibc than SteamOS has"; exit 1; }
 mkdir -p "$WORK/package/licenses/bccs"
 cp "$HERE"/*.patch "$HERE/make-kyty.sh" "$HERE/../kyty.sha256" "$WORK/src/LICENSE" "$WORK/package/licenses/bccs/"
 cat > "$WORK/package/licenses/bccs/README.txt" <<T

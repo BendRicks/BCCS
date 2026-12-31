@@ -888,10 +888,10 @@ class Plugin(kyty.Plugin):
             return {"ok": False, "log": str(e)}
         return {"ok": True}
 
-    async def get_pad(self, title_id):
-        """Which button of the pad in hand is which of the console's, in the layout Steam has for this game."""
+    async def get_pad(self, title_id, pad=0):
+        """PAD: Steam's number of its kind. Which button of the pad in hand is which of the console's, in the layout Steam has for this game."""
         g = await self.get_game(title_id)
-        return await asyncio.to_thread(pad_layout.in_use, STEAM_DIR, f"{g['name']} ({g['platform']})") if g else {}
+        return await asyncio.to_thread(pad_layout.in_use, STEAM_DIR, f"{g['name']} ({g['platform']})", pad) if g else {}
 
     async def get_art(self, path):
         if not await asyncio.to_thread(ps4.info, path):

@@ -55,18 +55,19 @@ BCCS adds a layout called **PS4 or PS5 game (BCCS)** to Steam's templates and pi
 
 Change or delete any of it in Steam Input. If you pick another layout, BCCS leaves it alone.
 
+"View" is the left one of the two middle buttons, whatever it is called on your gamepad: Share, Select, Minus, Back. If you described an unknown gamepad to Steam and skipped that button, the layout uses Options instead: hold it to press the touch pad.
+
+The first time you start a game with a gamepad that is not a DualShock 4 or DualSense, Steam shows its own notice that it translates the gamepad and that the button pictures in the game may not match. It comes once per game.
+
 ### Motion sensor
 
-Games get the motion of the gamepad's own sensor, next to Steam Input: nothing to switch on. BCCS only reads the sensor, everything else still goes through Steam Input. Hold the gamepad still for a moment after the game starts, that sets the zero.
+Games get the motion of the gamepad's own sensor, and there is nothing to switch on. BCCS asks Steam for the readings, so any gamepad whose motion sensor Steam can read should work. It is confirmed on one so far, the 8BitDo Ultimate 2 Wireless.
 
-| Gamepad | Motion |
-|---|---|
-| DualShock 4, DualSense, DualSense Edge | yes |
-| Switch Pro Controller | yes |
-| 8BitDo Ultimate 2 Wireless | in D-input mode; in its Xbox mode it doesn't send any |
-| Xbox gamepads | they have no sensor |
+- The 8BitDo Ultimate 2 Wireless sends motion in D-input mode only.
+- Xbox gamepads have no motion sensor.
+- With Steam unloaded for a PS5 game, the game reads the gamepad itself.
 
-The code follows how these gamepads are documented and is tested with made-up data only. Reports from real ones are welcome.
+Reports from other gamepads are welcome.
 
 ### Good to know
 

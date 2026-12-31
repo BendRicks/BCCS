@@ -22,7 +22,7 @@ core/devtools/widget/shader_list.cpp core/signals.cpp core/kernel/dmem_map.h cor
 core/kernel/blockpool.cpp core/kernel/vm_map.h core/kernel/vm_map.cpp core/kernel/kernel.h core/kernel/kernel.cpp core/ipc/ipc.cpp
 shader_recompiler/ir/passes/ring_access_elimination.cpp shader_recompiler/ir/passes/lower_user_clip_planes.cpp
 shader_recompiler/frontend/translate/scalar_flow.cpp emulator.cpp
-sdl_window.cpp imgui/big_picture/imgui_impl_sdl3_big_picture.cpp imgui/renderer/imgui_core.cpp imgui/renderer/imgui_core.h
+sdl_window.cpp input/controller.cpp input/controller.h core/libraries/pad/pad.cpp imgui/big_picture/imgui_impl_sdl3_big_picture.cpp imgui/renderer/imgui_core.cpp imgui/renderer/imgui_core.h
 imgui/renderer/texture_manager.cpp imgui/renderer/texture_manager.h""".split()
 
 if "--files" in sys.argv:
@@ -154,6 +154,24 @@ with File(SRC / "input/controller.cpp") as f:
                 }
                 if (EmulatorSettings.IsMotionControlsEnabled()) {
 """)
+    f.sub('#include "input/controller.h"\n', '#include "input/bcps_motion.h"\n#include "input/controller.h"\n')
+    # Which way up the pad is: held by the pull of the earth.
+    f.sub("    CalculateOrientation(m_state.angularVelocity, delta_time, m_state.orientation, orientation);\n", """    auto rate = m_state.angularVelocity;
+    MotionLevel(&m_up, &m_state.orientation.x, accel_buf, &rate.x);
+    CalculateOrientation(rate, delta_time, m_state.orientation, orientation);
+""")
+    f.sub("    m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};\n", "    m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};\n    m_up = {};\n")
+    f.sub("    m_state.connected = false;\n    m_last_orientation_update = 0;\n", "    m_state.connected = false;\n    m_last_orientation_update = 0;\n    m_up = {};\n")
+with File(SRC / "input/controller.h") as f:
+    f.sub("    u64 m_last_orientation_update{};\n", "    u64 m_last_orientation_update{};\n    MotionUp m_up{};\n")
+    f.sub("#pragma once\n", '#pragma once\n\n#include "input/bcps_motion.h"\n')
+with File(SRC / "core/libraries/pad/pad.cpp") as f:
+    f.re(r" \* 0\.098;", " / 9.80665f; // in g", 3)
+    f.re(r"(scePadSetMotionSensorState\(s32 handle, bool bEnable\) \{\n)    LOG_ERROR\(Lib_Pad, \"\(STUBBED\) called\"\);\n", r"\1    MotionAsked(bEnable);\n")
+    f.sub('    LOG_INFO(Lib_Pad, "scePadResetOrientation called handle = {}", handle);\n', '    MotionNote("this way up is straight (reset)");\n')
+    for name, what in ("AngularVelocityDeadband", "small turns are none"), ("TiltCorrection", "tilt corrected"):
+        f.re(r'(scePadSet%sState\(s32 handle, bool bEnable\) \{\n)    LOG_ERROR\(Lib_Pad, "\(STUBBED\) called"\);\n' % name,
+             r'\1    MotionNote(bEnable ? "%s: on" : "%s: off");\n' % (what, what))
     f.sub('#include "input/controller.h"\n', '#include "input/bcps_motion.h"\n#include "input/controller.h"\n')
 with File(SRC / "imgui/big_picture/imgui_impl_sdl3_big_picture.cpp") as f:
     f.re(r"// Vulkan support \(the Vulkan renderer.*?\n\}\n\n", "")

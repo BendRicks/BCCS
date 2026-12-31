@@ -1,0 +1,130 @@
+From 7e0b4eaa548e32cbb12e0144cf42af934184c48e Mon Sep 17 00:00:00 2001
+From: BCCS <bccs@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:55:06 +0100
+Subject: [PATCH] The game's word about the motion sensor ends the reading of
+ it
+
+---
+ .../presentation/motion/bcps_motion.c         | 34 ++++++++++++++-----
+ .../presentation/motion/bcps_motion.h         |  2 ++
+ src/libs/controller.cpp                       |  1 +
+ 3 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/src/graphics/presentation/motion/bcps_motion.c b/src/graphics/presentation/motion/bcps_motion.c
+index 2cedc64d..3e80a885 100644
+--- a/src/graphics/presentation/motion/bcps_motion.c
++++ b/src/graphics/presentation/motion/bcps_motion.c
+@@ -12,6 +12,7 @@
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/eventfd.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -23,8 +24,9 @@ extern char** environ;
+ static struct {
+ 	MotionSink  sink;
+ 	const char* helper;
+-	atomic_bool off;
+-} s;
++	atomic_bool off, refused; // by the pad's own sensor, by the game
++	int         news;         // an eventfd: one of the two is another
++} s = {.news = -1};
+ 
+ static uint64_t Now(void) {
+ 	struct timespec t;
+@@ -60,6 +62,7 @@ static pid_t Start(int* from) {
+ 	*from = p[0];
+ 	return pid;
+ }
++static bool  Wanted(void) { return !atomic_load(&s.off) && !atomic_load(&s.refused); }
+ static void* Follow(void* unused) {
+ 	(void)unused;
+ 	pthread_setname_np(pthread_self(), "BCPS:Motion");
+@@ -67,14 +70,22 @@ static void* Follow(void* unused) {
+ 	if (test) Swing(test);
+ 	float m[6], accel[3] = {0, G, 0};
+ 	bool  turns = false, said = false;
+-	for (;; sleep(5)) { // it ends when Steam does, and Steam may come back
++	for (;; poll(&(struct pollfd){.fd = s.news, .events = POLLIN}, 1, 5000)) { // it ends when Steam does, and Steam may come back
++		uint64_t seen;
++		(void)!read(s.news, &seen, sizeof seen);
++		while (!Wanted()) poll(&(struct pollfd){.fd = s.news, .events = POLLIN}, 1, -1), (void)!read(s.news, &seen, sizeof seen);
+ 		int         from = -1;
+ 		const pid_t pid  = Start(&from);
+ 		if (pid < 0) return NULL;
+ 		for (;;) {
+-			struct pollfd p = {.fd = from, .events = POLLIN};
+-			const int     r = poll(&p, 1, turns ? 200 : -1);
++			struct pollfd p[2] = {{.fd = from, .events = POLLIN}, {.fd = s.news, .events = POLLIN}};
++			const int     r    = poll(p, 2, turns ? 200 : -1);
+ 			if (r < 0 && errno == EINTR) continue;
++			if (r > 0 && p[1].revents) {
++				(void)!read(s.news, &seen, sizeof seen);
++				if (!Wanted()) break;
++				continue;
++			}
+ 			// Gone or silent in the middle of a turn: a game would go on turning for good.
+ 			if (r == 0) {
+ 				turns = false, s.sink((float[3]){0}, accel, Now());
+@@ -84,7 +95,6 @@ static void* Follow(void* unused) {
+ 			if (n < 0 && errno == EINTR) continue;
+ 			if (n != sizeof m) break;
+ 			if (!said) said = true, fprintf(stderr, "[motion] the pad reports it\n");
+-			if (atomic_load(&s.off)) continue;
+ 			for (int i = 0; i < 3; i++) accel[i] = m[3 + i];
+ 			turns = true, s.sink(m, accel, Now());
+ 		}
+@@ -92,13 +102,21 @@ static void* Follow(void* unused) {
+ 		close(from), kill(pid, SIGKILL), waitpid(pid, NULL, 0);
+ 	}
+ }
+-void MotionWanted(bool on) { atomic_store(&s.off, !on); }
++static void Change(atomic_bool* what, bool to) {
++	if (atomic_exchange(what, to) != to && s.news >= 0) (void)!write(s.news, &(uint64_t){1}, sizeof(uint64_t));
++}
++void MotionWanted(bool on) { Change(&s.off, !on); }
++void MotionAsked(bool on) {
++	static atomic_int said = -1;
++	if (atomic_exchange(&said, on) != on) fprintf(stderr, "[motion] the game turns the sensor %s\n", on ? "on" : "off");
++	Change(&s.refused, !on);
++}
+ void MotionStart(MotionSink sink) {
+ 	static atomic_flag once = ATOMIC_FLAG_INIT;
+ 	const char*        e    = getenv("BCPS_MOTION");
+ 	s.helper                = getenv("BCPS_MOTION_HELPER");
+ 	if ((e && *e == '0') || (!(s.helper && *s.helper) && !getenv("BCPS_MOTION_TEST")) || atomic_flag_test_and_set(&once)) return;
+-	s.sink = sink;
++	s.sink = sink, s.news = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+ 	pthread_t t;
+ 	if (!pthread_create(&t, NULL, Follow, NULL)) pthread_detach(t);
+ }
+diff --git a/src/graphics/presentation/motion/bcps_motion.h b/src/graphics/presentation/motion/bcps_motion.h
+index baffdcf3..518e13e2 100644
+--- a/src/graphics/presentation/motion/bcps_motion.h
++++ b/src/graphics/presentation/motion/bcps_motion.h
+@@ -12,6 +12,8 @@ typedef void (*MotionSink)(const float gyro[3], const float accel[3], uint64_t t
+ void MotionStart(MotionSink sink);
+ // off: the pad the game has brings its own.
+ void MotionWanted(bool on);
++// The game's own word (scePadSetMotionSensorState). Until it says anything the sensor is on. off: nothing is read.
++void MotionAsked(bool on);
+ 
+ // Steam's numbers (x to the right, y away from the player, z up; 16384 for 1 g, 32768 for 2000 degrees a second) as above.
+ static inline void MotionFromSteam(const float g[3], const float a[3], float gyro[3], float accel[3]) {
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index c5122a9e..42a56158 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -1591,6 +1591,7 @@ int KYTY_SYSV_ABI PadSetMotionSensorState(int handle, bool enable) {
+ 
+ 	LOGF("\t enable = %s\n", (enable ? "true" : "false"));
+ 	PlayerForHandle(handle)->SetMotionSensorState(enable);
++	MotionAsked(enable);
+ 
+ 	return OK;
+ }
+-- 
+2.55.0
+

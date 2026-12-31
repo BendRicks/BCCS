@@ -116,9 +116,14 @@ composed_back() {
 lean() { python3 "$HERE/steam_lean.py" "$@" 9>&-; }
 LEAN=
 [ "$(value STEAM)" = lean ] && [ "$(systemctl --user is-active steam-launcher.service 2>/dev/null)" = active ] && LEAN=1
+HDR=1; [ "$(value HDR)" = keep ] && HDR=
+# Once more from outside, for a starter that is killed.
+systemd-run --user --collect --quiet --setenv=COMPOSED="$COMPOSED" --setenv=LEAN="$LEAN" --setenv=HDR=$HDR --setenv=BCPS_CLOCK="${BCPS_CLOCK:-}" \
+	--setenv=BCCS_ROOT_DISPLAY="${BCCS_ROOT_DISPLAY:-:0}" --setenv=GAMESCOPE_WAYLAND_DISPLAY="${GAMESCOPE_WAYLAND_DISPLAY:-}" "$HERE/after_game.sh" $$ "$SHARE/.running" 2>/dev/null 9>&-
 # shellcheck disable=SC2086
 trap 'composed_back; [ -z "$LEAN" ] || lean --restore; screen 0; [ -z "${BCPS_CLOCK:-}" ] || [ "$BCPS_CLOCK" = 0 ] || governor call SetLoadTarget dd $BCPS_CLOCK' EXIT
 screen 1
+export BCPS_MOTION_HELPER=${BCPS_MOTION_HELPER-$HERE/bin/bccs-motion}
 [ -z "$LEAN" ] || lean --before "$LOG" &
 LD_PRELOAD=$BCCS_PRELOAD "$HERE/lib/ld-linux-x86-64.so.2" --library-path "$HERE/lib:/usr/lib:/usr/lib64:$HERE/lib-fallback" "$HERE/bin/shadps4" \
 	"${ARGS[@]}" "$GAME/eboot.bin" 9>&- > >(keep) 2>&1 &
